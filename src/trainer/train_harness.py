@@ -13,12 +13,16 @@
 import torch
 import torch.nn as nn
 import torchmetrics
-import time, math, numbers, secrets, warnings, contextlib, reprlib, copy
+import time, math, numbers, secrets, warnings, contextlib, reprlib, copy, os, platform
 from collections.abc import Mapping
 try:
     from tqdm.auto import tqdm   # widget bars in Jupyter, text bars in a terminal
 except ImportError:
     tqdm = None
+try:
+    import psutil   # optional: free RAM and usable cpu cores in the setup summary
+except ImportError:
+    psutil = None
 
 
 class _NoBar:
@@ -163,10 +167,15 @@ class Trainer:
     monitor: what picks the best checkpoint and drives early stopping: 'loss' (the weighted
         validation loss), 'metric' (single output), or the name/index of an output with a metric.
         Default: 'metric' for single-output models, 'loss' for multiple outputs.
-    verbose: print a summary of the setup, what is monitored, each epoch's results and which
-        checkpoint was restored. Warnings are shown either way. Can be changed later via .verbose.
-    progress: show tqdm progress bars, one over the epochs and one for each epoch's batches
-        (off when verbose=False or tqdm isn't installed). Can be changed later via .progress.
+    verbose: how much is printed, as a level (each includes the ones below). Warnings are shown at
+        every level, and setting .verbose later works too.
+          0 or 'silent' (or False): nothing, no progress bars, e.g. for hyperparameter sweeps.
+          1 or 'epochs': one line per epoch, early stopping and the restored checkpoint; no bars,
+            which suits logs and scripts.
+          2 or 'normal' (default, or True): also the setup summary (with a short hardware line),
+            the outputs/what is monitored, and tqdm progress bars over the epochs and each pass's
+            batches (if tqdm is installed).
+          3 or 'full': the setup summary also lists every GPU, cpu details and library versions.
     grad_clip: max norm for gradient clipping. After every backward pass, if the total L2 norm of
         all the gradients exceeds grad_clip, they are all scaled down to that norm (the direction
         is kept); below it they are left alone. None, 0 or False (default): off. float('inf')
@@ -224,8 +233,7 @@ class Trainer:
             prepare_batch=None,
             loss_weights=None,
             monitor=None,
-            verbose=True,
-            progress=True,
+            verbose='normal',
             grad_clip=None,
             reset_state=None,
             ar=0.0,
@@ -233,7 +241,6 @@ class Trainer:
             batch_size=32,
             ):
         self.verbose = verbose
-        self.progress = progress
         self._set_grad_clip(grad_clip)
         self._set_reset_state(reset_state, model)
         self._set_activation_reg(0.0 if ar is None else ar, 0.0 if tar is None else tar)
@@ -345,7 +352,7 @@ class Trainer:
         # the batch bar of the current train() run, reused by every epoch and validation pass
         self._run_bar = None
 
-        if self.verbose:
+        if self.verbose >= 2:
             # several of these are defaults or guessed from the model's output, so say what was picked
             n_params = sum(p.numel() for p in self.model.parameters())
             n_trainable = sum(p.numel() for p in self.model.parameters() if p.requires_grad)
@@ -355,6 +362,7 @@ class Trainer:
                     ' with GradScaler' if self.scaler.is_enabled() else '')
             rows = {
                 'device': f'{self.device}{device_note}',
+                **self._describe_hardware(model_devices or {self.device}, full=self.verbose >= 3),
                 'model': f'{type(self.model).__name__}, {self._count(n_params)} params '
                          f'({self._count(n_trainable)} trainable)',
                 'criterion': f'{self._describe_spec(criterion)}{criterion_note}',
@@ -379,6 +387,103 @@ class Trainer:
                 if value is not None:
                     print(f'  {name + ":":<{width}}{value}')
 
+
+    _VERBOSE_LEVELS = {'silent': 0, 'epochs': 1, 'normal': 2, 'full': 3}
+
+    @property
+    def verbose(self):
+        return self._verbose
+
+    @verbose.setter
+    def verbose(self, level):
+        # True/False keep their old meaning (the default level / nothing); stored as an int 0-3
+        if isinstance(level, bool):
+            level = 2 if level else 0
+        level = self._VERBOSE_LEVELS.get(level, level)
+        if not isinstance(level, int) or not 0 <= level <= 3:
+            raise ValueError(f'verbose must be 0-3 or one of {list(self._VERBOSE_LEVELS)}, got {level!r}')
+        self._verbose = level
+
+    @staticmethod
+    def _gb(n_bytes):
+        return f'{n_bytes / 2**30:.1f} GB'
+
+    @classmethod
+    def _describe_hardware(cls, used_devices, full=False):
+        # setup summary rows on the gpus and the cpu. Free memory is only read for the cuda devices the model
+        # is on: torch.cuda.mem_get_info opens a CUDA context (a few hundred MB) on the device it asks about.
+        rows = {}
+        used_cuda = {torch.cuda.current_device() if d.index is None else d.index
+                     for d in map(torch.device, used_devices) if d.type == 'cuda'}
+        if torch.cuda.is_available():
+            gpus = []
+            for i in range(torch.cuda.device_count()):
+                props = torch.cuda.get_device_properties(i)
+                if i in used_cuda:
+                    free, total = torch.cuda.mem_get_info(i)
+                    mem = f'{cls._gb(free)} free of {cls._gb(total)}'
+                else:
+                    mem = cls._gb(props.total_memory)
+                gpus.append((props, mem))
+            if full:
+                for i, (props, mem) in enumerate(gpus):
+                    rows[f'gpu {i}'] = (f'{props.name}, {mem}, compute {props.major}.{props.minor}, '
+                                        f'{props.multi_processor_count} SMs' + (' (used)' if i in used_cuda else ''))
+            else:
+                # e.g. '4x NVIDIA A100-SXM4-80GB; cuda:0 77.9 GB free of 79.3 GB'
+                names = [p.name for p, _ in gpus]
+                kinds = ', '.join(f'{names.count(n)}x {n}' if names.count(n) > 1 else n for n in dict.fromkeys(names))
+                used = '; '.join(f'cuda:{i} {gpus[i][1]}' for i in sorted(used_cuda))
+                rows['gpu'] = kinds + (f'; {used}' if used else f' ({gpus[0][1]} each)' if len(set(names)) == 1 else '')
+        elif torch.mps.is_available():
+            # Apple GPUs share the system RAM; this is how much of it Metal lets the GPU use
+            limit = getattr(torch.mps, 'recommended_max_memory', None)
+            rows['gpu'] = 'Apple GPU (mps), unified memory' + (f', up to {cls._gb(limit())} for the GPU' if limit else '')
+
+        n_cores = os.cpu_count()
+        try:
+            usable = len(os.sched_getaffinity(0))   # fewer under taskset, SLURM, some containers (Linux only)
+        except AttributeError:
+            usable = n_cores
+        cpu = f'{n_cores} cores' + (f' ({usable} usable by this process)' if usable != n_cores else '')
+        if torch.get_num_threads() != usable:
+            cpu += f', torch uses {torch.get_num_threads()} threads'
+        if psutil is not None:
+            mem = psutil.virtual_memory()
+            cpu += f' | RAM {cls._gb(mem.available)} free of {cls._gb(mem.total)}'
+        else:
+            try:
+                cpu += f' | RAM {cls._gb(os.sysconf("SC_PHYS_PAGES") * os.sysconf("SC_PAGE_SIZE"))}'
+            except (ValueError, OSError, AttributeError):
+                pass
+        rows['cpu'] = cpu
+        if full:
+            rows['cpu model'] = cls._cpu_model()
+            versions = [f'python {platform.python_version()}', f'torch {torch.__version__}']
+            if torch.version.cuda:
+                versions.append(f'CUDA {torch.version.cuda}')
+                if torch.backends.cudnn.is_available():
+                    versions.append(f'cuDNN {torch.backends.cudnn.version()}')
+            versions.append(f'torchmetrics {torchmetrics.__version__}')
+            rows['versions'] = ', '.join(versions) + f' | {platform.system()} {platform.release()}'
+        return rows
+
+    @staticmethod
+    def _cpu_model():
+        # platform.processor() is just 'arm'/'i386' on macOS and often empty on Linux
+        try:
+            if platform.system() == 'Darwin':
+                import subprocess
+                return subprocess.run(['sysctl', '-n', 'machdep.cpu.brand_string'], capture_output=True,
+                                      text=True, timeout=2).stdout.strip() or platform.machine()
+            if platform.system() == 'Linux':
+                with open('/proc/cpuinfo') as f:
+                    for line in f:
+                        if line.startswith('model name'):
+                            return line.split(':', 1)[1].strip()
+        except Exception:
+            pass
+        return platform.processor() or platform.machine()
 
     @staticmethod
     def _best_accelerator():
@@ -579,7 +684,7 @@ class Trainer:
             m = self._metrics[None if monitor == 'metric' else monitor]
             self.higher_is_better = getattr(m, 'higher_is_better', None) is not False
         self._outputs_ready = True
-        if self.verbose:
+        if self.verbose >= 2:
             if self._out_keys is not None:
                 self._print('Outputs: ' + ', '.join(
                     f'{k} (loss weight {self._weights[k]:g}, '
@@ -673,7 +778,7 @@ class Trainer:
     _postfix_every = 25
 
     def _bars_on(self):
-        return self.progress and self.verbose and tqdm is not None
+        return self.verbose >= 2 and tqdm is not None
 
     def _bar(self, iterable=None, **kwargs):
         return tqdm(iterable, dynamic_ncols=True, **kwargs) if self._bars_on() else _NoBar(iterable)
@@ -965,7 +1070,7 @@ class Trainer:
             self.lr_scheduler = torch.optim.lr_scheduler.OneCycleLR(self.optimizer, max_lr = max_lr, pct_start=pct_start,
                                   anneal_strategy=anneal_strategy, epochs=n_epochs, steps_per_epoch=steps_per_epoch)
             self._step_per_batch = True
-            if self.verbose:
+            if self.verbose >= 2:
                 print(f'Scheduler: OneCycleLR for this run, max lr {max_lr:g}, stepped every batch')
             self.train(n_epochs, early_stopping, patience, loss_weights=loss_weights, grad_clip=grad_clip,
                        ar=ar, tar=tar)
@@ -1088,7 +1193,7 @@ class Trainer:
                     parts.append(f'grad norm: {train_results["grad_norm"]:.3g}'
                                  + (f' (clipped {train_results["clipped"]:.0%})'
                                     if not math.isinf(self.grad_clip) else ''))
-                if self.verbose:
+                if self.verbose >= 1:
                     self._print(f'{epoch + 1}/{n_epochs}:  ' + ' | '.join(parts)
                                 + f' | in {t1 - t0:.1f}s{" (incl. compile)" if self._needs_warmup else ""}'
                                 + f' + {t2 - t1:.1f}s valid | lr: {self.history["learning_rate"][-1]:.8f}')
@@ -1098,7 +1203,7 @@ class Trainer:
                 self._needs_warmup = False
 
                 if early_stopping and (patience_counter >= patience):
-                    if self.verbose:
+                    if self.verbose >= 1:
                         self._print(f'Early stopping: no improvement for {patience} epoch{"s" if patience != 1 else ""}')
                     break
 
@@ -1106,7 +1211,7 @@ class Trainer:
                     self.lr_scheduler.step()
         if self.checkpoint_path is not None and best_value is not None:
             self.model.load_state_dict(torch.load(self.checkpoint_path, map_location=self.device, weights_only=True))
-            if self.verbose:
+            if self.verbose >= 1:
                 print(f'Restored the best weights, from epoch {best_epoch} '
                       f'(valid {self._monitor_key.replace("/", " ")}: {best_value:.4f})')
         #return self.history
