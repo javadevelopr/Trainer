@@ -128,6 +128,8 @@ class Trainer:
         train_one_cycle(...)  train() with a temporary OneCycleLR schedule stepped every batch.
         evaluate(dataloader)  metric (single output) or dict of losses/metrics (multiple outputs).
         sync_optimizer()      match the optimizer to the model's current parameters (train() calls it).
+        best_results()        every history value at .best_epoch, the epoch whose weights the model holds.
+        best_metric(split)    the train or valid metric at .best_epoch.
     Per-epoch results are kept in .history.
 
     Constructor arguments:
@@ -349,6 +351,9 @@ class Trainer:
 
         # train_/valid_ loss and metric per epoch; with multiple outputs also per output, e.g. 'valid_metric/aux'
         self.history = {}
+        # 1-based index into history of the epoch whose weights the model holds after train(): the best
+        # epoch of the last run when checkpointing, else its last epoch. None before any training.
+        self.best_epoch = None
         # the batch bar of the current train() run, reused by every epoch and validation pass
         self._run_bar = None
 
@@ -1182,6 +1187,15 @@ class Trainer:
                         torch.save(self.model.state_dict(), self.checkpoint_path)
                 else:
                     patience_counter += 1
+                # history holds every run, so this indexes all of it, not just this run's epochs
+                if improved or self.checkpoint_path is None:
+                    self.best_epoch = len(self.history['learning_rate'])
+                    # kept as a copy: keys such as train_grad_norm aren't in every epoch, so a history
+                    # index can't always be matched to the right entry of every list
+                    self._best_results = {f'{split}_{k}': v for split, results in
+                                          (('train', train_results), ('valid', valid_results))
+                                          for k, v in results.items()}
+                    self._best_results['learning_rate'] = self.history['learning_rate'][-1]
 
                 # per-output losses are in self.history; the printout shows the total loss and the metrics
                 parts = [f'{split} {k.replace("/", " ")}: {v:.4f}' + (' (best)' if improved and split == 'valid'
@@ -1215,3 +1229,38 @@ class Trainer:
                 print(f'Restored the best weights, from epoch {best_epoch} '
                       f'(valid {self._monitor_key.replace("/", " ")}: {best_value:.4f})')
         #return self.history
+
+    def best_results(self):
+        """The values recorded for .best_epoch (as in .history), as a dict with an 'epoch' key.
+
+        .best_epoch is the epoch whose weights the model holds after train(): the best epoch of the
+        most recent train() run when checkpointing (the restored weights), else its last epoch. It
+        counts all the epochs in .history, which accumulates over train() runs.
+        E.g. {'epoch': 17, 'train_loss': ..., 'train_metric': ..., 'valid_loss': ...,
+        'valid_metric': ..., 'learning_rate': ...}, plus per-output keys such as 'valid_metric/aux'.
+        Train values are running averages over that epoch, while the weights were still changing,
+        so they can differ a little from evaluate() on the training data.
+        """
+        if self.best_epoch is None:
+            raise RuntimeError('no results yet: call train() first')
+        return {'epoch': self.best_epoch, **self._best_results}
+
+    def best_metric(self, split='valid'):
+        """The train or valid metric at .best_epoch (see best_results()).
+
+        split: 'valid' (default) or 'train'.
+        Returns a float for a single-output model, or the monitored output's metric for multiple
+        outputs; when the monitor is 'loss', a dict {output: metric} with every output's metric.
+        """
+        if split not in ('train', 'valid'):
+            raise ValueError(f"split must be 'train' or 'valid', got {split!r}")
+        results = self.best_results()
+        if self._out_keys is None:
+            return results[f'{split}_metric']
+        if self._monitor != 'loss':
+            return results[f'{split}_metric/{self._monitor}']
+        prefix = f'{split}_metric/'
+        metrics = {k.removeprefix(prefix): v for k, v in results.items() if k.startswith(prefix)}
+        if not metrics:
+            raise ValueError('no output has a metric: pass metric= to Trainer')
+        return metrics
