@@ -3,7 +3,7 @@
 #
 # Date Created: Oct 07,2026
 #
-# Last Modified: Wed Oct 28 22:59:18 2026
+# Last Modified: Fri Nov 27 2026
 #
 # Author: samuelo, claude
 #
@@ -13,7 +13,7 @@
 import torch
 import torch.nn as nn
 import torchmetrics
-import time, math, numbers, secrets, warnings, contextlib, reprlib, copy, os, platform
+import time, math, numbers, secrets, warnings, contextlib, reprlib, copy, os, platform, functools, inspect
 from collections.abc import Mapping
 try:
     from tqdm.auto import tqdm   # widget bars in Jupyter, text bars in a terminal
@@ -147,10 +147,21 @@ class Trainer:
     criterion: the loss; a list/dict gives one loss per output, a single loss is applied to every
         output. Default: BCEWithLogitsLoss for one logit per sample, else CrossEntropyLoss
         (single-output models only).
-    optimizer: default AdamW(lr=default_lr, weight_decay=weight_decay).
+    optimizer: an optimizer, or an optimizer class/factory that is called with the parameters (e.g.
+        torch.optim.SGD or functools.partial(torch.optim.SGD, lr=0.1, momentum=0.9)).
+        Default: AdamW(lr=default_lr, weight_decay=weight_decay).
+    param_groups: per-group hyperparameters, torch-style: a list of dicts with a 'params' key, e.g.
+        [{'params': model.body.parameters(), 'lr': 1e-5}, {'params': model.head.parameters()}],
+        or a function model -> such a list. Settings a group leaves out come from the optimizer's
+        defaults (default_lr and weight_decay for the default AdamW). Model parameters in no group
+        are put in a last group with the defaults. Given with an optimizer instance, the optimizer
+        is rebuilt with the same class and defaults, with a warning (ValueError if lr_scheduler is
+        also an instance, as it is tied to the replaced optimizer).
     metric: a torchmetrics metric; a list/dict gives one per output (None for no metric), a single
         metric is copied for every output. Default: Accuracy for single-output models, none otherwise.
-    lr_scheduler: stepped every epoch.
+    lr_scheduler: stepped every epoch. Either a scheduler built on the optimizer you pass, or a factory
+        called with the trainer's optimizer, e.g. functools.partial(torch.optim.lr_scheduler.StepLR,
+        step_size=10) (needed with the default optimizer, a class/factory, or param_groups).
     default_lr, weight_decay: used only for the default optimizer.
     checkpoint_path: where the best model is saved and reloaded after training;
         'auto' picks a random file name, None disables checkpointing.
@@ -221,6 +232,7 @@ class Trainer:
             valid_dataloader,
             criterion=None,
             optimizer=None,
+            param_groups=None,
             metric=None,
             lr_scheduler=None,
             default_lr = 1e-3,
@@ -282,8 +294,37 @@ class Trainer:
         self.device = torch.device(device)
 
         self.model = model if spread else model.to(self.device)
-        optimizer_note = '' if optimizer else ' (default)'
-        self.optimizer = optimizer or torch.optim.AdamW(self.model.parameters(), lr=default_lr, weight_decay=weight_decay)
+        # optimizer: None (default AdamW), a class/factory called with the params, or a ready instance
+        optimizer_note = ''
+        if optimizer is None:
+            optimizer_note = ' (default)'
+            optimizer = functools.partial(torch.optim.AdamW, lr=default_lr, weight_decay=weight_decay)
+        if isinstance(optimizer, torch.optim.Optimizer):
+            self.optimizer = optimizer
+            if param_groups is not None:
+                # the instance's own groups are replaced; its class, defaults and any state are kept
+                warnings.warn('both optimizer and param_groups were given: the optimizer is rebuilt with '
+                              'param_groups (same class and defaults). Pass the optimizer class instead, e.g. '
+                              'optimizer=torch.optim.SGD or functools.partial(torch.optim.SGD, momentum=0.9).')
+                if lr_scheduler is not None and hasattr(lr_scheduler, 'optimizer'):
+                    raise ValueError('lr_scheduler is tied to the optimizer instance that param_groups replaces, '
+                                     'so it would stop working. Pass the optimizer class (or a functools.partial) '
+                                     'and a scheduler factory, e.g. lr_scheduler=functools.partial('
+                                     'torch.optim.lr_scheduler.StepLR, step_size=10).')
+                self.optimizer = self._new_optimizer(param_groups)
+                optimizer_note = ' (rebuilt with param_groups)'
+        elif callable(optimizer):
+            self.optimizer = optimizer(self.model.parameters() if param_groups is None
+                                       else self._make_param_groups(param_groups))
+        else:
+            raise TypeError(f'optimizer must be an optimizer, an optimizer class or a factory, not {optimizer!r}')
+        # a scheduler can't be built before the trainer's optimizer exists, so a factory is called with it
+        if lr_scheduler is not None and not hasattr(lr_scheduler, 'optimizer'):
+            lr_scheduler = lr_scheduler(self.optimizer)
+        if lr_scheduler is not None and lr_scheduler.optimizer is not self.optimizer:
+            raise ValueError("lr_scheduler was built on a different optimizer than the trainer's, so it would "
+                             'have no effect. Pass a scheduler factory instead, e.g. lr_scheduler='
+                             'functools.partial(torch.optim.lr_scheduler.StepLR, step_size=10).')
 
         criterion_note = metric_note = ''
         if metric is None or criterion is None:
@@ -361,7 +402,6 @@ class Trainer:
             # several of these are defaults or guessed from the model's output, so say what was picked
             n_params = sum(p.numel() for p in self.model.parameters())
             n_trainable = sum(p.numel() for p in self.model.parameters() if p.requires_grad)
-            group = self.optimizer.param_groups[0]
             if self.amp_enabled:
                 amp_note = 'on, ' + str(amp_dtype).removeprefix('torch.') + (
                     ' with GradScaler' if self.scaler.is_enabled() else '')
@@ -372,8 +412,7 @@ class Trainer:
                          f'({self._count(n_trainable)} trainable)',
                 'criterion': f'{self._describe_spec(criterion)}{criterion_note}',
                 'metric': f'{self._describe_spec(metric)}{metric_note}',
-                'optimizer': f'{type(self.optimizer).__name__}{optimizer_note}, lr {group["lr"]:g}'
-                             + (f', weight decay {group["weight_decay"]:g}' if group.get('weight_decay') else ''),
+                'optimizer': f'{type(self.optimizer).__name__}{optimizer_note}, {self._describe_param_groups()}',
                 'scheduler': f'{type(lr_scheduler).__name__}, stepped every epoch' if lr_scheduler else 'none',
                 'grad clip': self._describe_grad_clip(),
                 'reset state': self._describe_reset_state(),
@@ -1062,15 +1101,20 @@ class Trainer:
             grad_clip=None,
             ar=None,
             tar=None,
+            param_groups=None,
             ):
         """Train with a one-cycle lr schedule; the optimizer's lr and momentum settings are restored afterwards.
 
-        n_epochs, early_stopping, patience, loss_weights, grad_clip, ar, tar: as for train().
+        n_epochs, early_stopping, patience, loss_weights, grad_clip, ar, tar, param_groups: as for train().
+            New param_groups are applied before the schedule starts and kept afterwards; each group's
+            max lr is max_lr.
         max_lr: peak learning rate.
         pct_start: fraction of the steps spent increasing the learning rate.
         anneal_strategy: 'cos' or 'linear'.
         """
         steps_per_epoch = len(self.train_dataloader)
+        if param_groups is not None:
+            self._set_param_groups(param_groups)
         with self._temporary_lr_schedule():
             self.lr_scheduler = torch.optim.lr_scheduler.OneCycleLR(self.optimizer, max_lr = max_lr, pct_start=pct_start,
                                   anneal_strategy=anneal_strategy, epochs=n_epochs, steps_per_epoch=steps_per_epoch)
@@ -1094,6 +1138,64 @@ class Trainer:
                 group.clear()
                 group.update(hparams, params=params)
 
+
+    def _make_param_groups(self, param_groups):
+        # torch-style groups with the params as lists; model params left out of every group go in a last
+        # group that gets the optimizer's defaults, so nothing trainable is silently left out
+        if callable(param_groups):
+            param_groups = param_groups(self.model)
+        param_groups = list(param_groups)
+        if not param_groups:
+            raise ValueError('param_groups is empty')
+        if all(torch.is_tensor(g) for g in param_groups):   # a plain list of params is one group
+            param_groups = [{'params': param_groups}]
+        groups = []
+        for g in param_groups:
+            if not isinstance(g, Mapping) or 'params' not in g:
+                raise TypeError("param_groups must be a list of dicts with a 'params' key, e.g. "
+                                "[{'params': model.head.parameters(), 'lr': 1e-3}], or a function model -> list")
+            params = [g['params']] if torch.is_tensor(g['params']) else list(g['params'])
+            groups.append({**g, 'params': params})
+        model_params = list(self.model.parameters())
+        model_ids = {id(p) for p in model_params}
+        listed = {id(p) for g in groups for p in g['params']}
+        if listed - model_ids:
+            raise ValueError(f'param_groups has {len(listed - model_ids)} params that are not in the model '
+                             '(sync_optimizer would drop them); only the model\'s parameters can be grouped')
+        rest = [p for p in model_params if id(p) not in listed]
+        if rest:
+            groups.append({'params': rest})
+        return groups
+
+    def _new_optimizer(self, param_groups, **defaults):
+        # same class as the current optimizer with new groups; per-param state (Adam moments, momentum) carries over
+        old = self.optimizer
+        defaults = {**old.defaults, **defaults}
+        # defaults can hold keys __init__ doesn't take (AdamW's decoupled_weight_decay), so keep only its arguments
+        init_params = inspect.signature(type(old).__init__).parameters
+        if not any(p.kind is p.VAR_KEYWORD for p in init_params.values()):
+            defaults = {k: v for k, v in defaults.items() if k in init_params}
+        new = type(old)(self._make_param_groups(param_groups), **defaults)
+        for group in new.param_groups:
+            for p in group['params']:
+                if p in old.state:
+                    new.state[p] = old.state[p]
+        return new
+
+    def _set_param_groups(self, param_groups, **defaults):
+        if self.lr_scheduler is not None:
+            raise ValueError(f'param_groups would replace the optimizer that the lr_scheduler '
+                             f'({type(self.lr_scheduler).__name__}) is tied to. Set trainer.lr_scheduler = None '
+                             'first, then build a new one on trainer.optimizer after this call if needed.')
+        self.optimizer = self._new_optimizer(param_groups, **defaults)
+        if self.verbose >= 2:
+            print(f'Optimizer: {type(self.optimizer).__name__} rebuilt, {self._describe_param_groups()}')
+
+    def _describe_param_groups(self):
+        groups = self.optimizer.param_groups
+        values = lambda key: '/'.join(f'{float(g.get(key, 0)):g}' for g in groups)
+        return ((f'{len(groups)} param groups, ' if len(groups) > 1 else '') + f'lr {values("lr")}'
+                + (f', weight decay {values("weight_decay")}' if any(g.get('weight_decay') for g in groups) else ''))
 
     def sync_optimizer(self):
         """Make the optimizer match the model's current parameters; train() calls this automatically.
@@ -1127,7 +1229,7 @@ class Trainer:
 
 
     def train(self,n_epochs=5, early_stopping=False, patience = 10, lr=None, loss_weights=None, grad_clip=None,
-              ar=None, tar=None):
+              ar=None, tar=None, param_groups=None):
         """Train the model, validating after every epoch and reloading the best checkpoint at the end.
 
         n_epochs: number of epochs.
@@ -1139,16 +1241,25 @@ class Trainer:
             clipping off, None (default) keeps the current setting.
         ar, tar: new activation regularization coefficients for this and later runs (see Trainer);
             0 turns that penalty off, None (default) keeps the current setting.
+        param_groups: new param groups for this and later runs (see Trainer). The optimizer is rebuilt
+            with the same class and defaults, keeping each parameter's state (e.g. Adam moments). With
+            lr also given, lr is the default for groups that don't set their own, instead of
+            overriding every group. Raises ValueError if an lr_scheduler is set (it is tied to the old
+            optimizer).
         """
+        if param_groups is not None:
+            self._set_param_groups(param_groups, **({} if lr is None else {'lr': lr}))
         self.sync_optimizer()
         if grad_clip is not None:
             self._set_grad_clip(grad_clip)
         self._set_activation_reg(ar, tar)
         # lr overrides the optimizer's learning rate for this and subsequent runs; ignored when a scheduler is set
-        if lr is not None:
+        if lr is not None and param_groups is None:
             if self.lr_scheduler is not None:
                 warnings.warn('lr passed to train() is ignored because an lr_scheduler is set.')
             else:
+                # also the default, so groups added later (param_groups, sync_optimizer) get it too
+                self.optimizer.defaults['lr'] = lr
                 for param_group in self.optimizer.param_groups:
                     param_group['lr'] = lr
         if loss_weights is not None:
