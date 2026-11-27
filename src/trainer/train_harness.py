@@ -159,9 +159,13 @@ class Trainer:
         also an instance, as it is tied to the replaced optimizer).
     metric: a torchmetrics metric; a list/dict gives one per output (None for no metric), a single
         metric is copied for every output. Default: Accuracy for single-output models, none otherwise.
-    lr_scheduler: stepped every epoch. Either a scheduler built on the optimizer you pass, or a factory
+    lr_scheduler: stepped every epoch (see scheduler_step). Either a scheduler built on the optimizer you pass, or a factory
         called with the trainer's optimizer, e.g. functools.partial(torch.optim.lr_scheduler.StepLR,
         step_size=10) (needed with the default optimizer, a class/factory, or param_groups).
+    scheduler_step: 'epoch' (default) steps lr_scheduler after every epoch; 'batch' after every
+        optimizer step, for schedules sized in steps (warmup, e.g. LinearLR + CosineAnnealingLR in a
+        SequentialLR, with total steps = epochs * len(train batches)). Can be changed later through
+        trainer.scheduler_step, e.g. after setting trainer.lr_scheduler yourself.
     default_lr, weight_decay: used only for the default optimizer.
     checkpoint_path: where the best model is saved and reloaded after training;
         'auto' picks a random file name, None disables checkpointing.
@@ -253,6 +257,7 @@ class Trainer:
             ar=0.0,
             tar=0.0,
             batch_size=32,
+            scheduler_step='epoch',
             ):
         self.verbose = verbose
         self._set_grad_clip(grad_clip)
@@ -352,8 +357,8 @@ class Trainer:
         self._outputs_ready = False
 
         self.lr_scheduler = lr_scheduler
-        # OneCycleLR and similar schedulers must be stepped every batch, not every epoch
-        self._step_per_batch = False
+        # OneCycleLR, warmup and similar schedulers sized in optimizer steps are stepped every batch
+        self.scheduler_step = scheduler_step
         # 'auto' saves the best model to a random file name; None disables checkpointing
         self.checkpoint_path = f'{secrets.token_hex(8)}.pt' if checkpoint_path == 'auto' else checkpoint_path
 
@@ -413,7 +418,8 @@ class Trainer:
                 'criterion': f'{self._describe_spec(criterion)}{criterion_note}',
                 'metric': f'{self._describe_spec(metric)}{metric_note}',
                 'optimizer': f'{type(self.optimizer).__name__}{optimizer_note}, {self._describe_param_groups()}',
-                'scheduler': f'{type(lr_scheduler).__name__}, stepped every epoch' if lr_scheduler else 'none',
+                'scheduler': f'{type(lr_scheduler).__name__}, stepped every {self.scheduler_step}'
+                             if lr_scheduler else 'none',
                 'grad clip': self._describe_grad_clip(),
                 'reset state': self._describe_reset_state(),
                 'activation reg': self._describe_activation_reg(),
@@ -447,6 +453,16 @@ class Trainer:
         if not isinstance(level, int) or not 0 <= level <= 3:
             raise ValueError(f'verbose must be 0-3 or one of {list(self._VERBOSE_LEVELS)}, got {level!r}')
         self._verbose = level
+
+    @property
+    def scheduler_step(self):
+        return 'batch' if self._step_per_batch else 'epoch'
+
+    @scheduler_step.setter
+    def scheduler_step(self, value):
+        if value not in ('epoch', 'batch'):
+            raise ValueError(f"scheduler_step must be 'epoch' or 'batch', got {value!r}")
+        self._step_per_batch = value == 'batch'
 
     @staticmethod
     def _gb(n_bytes):
@@ -1016,7 +1032,7 @@ class Trainer:
                     self.scaler.update()
                     self.optimizer.zero_grad()
 
-                    if self._step_per_batch:
+                    if self._step_per_batch and self.lr_scheduler is not None:
                         self.lr_scheduler.step()
 
                 total_loss += loss.detach()
