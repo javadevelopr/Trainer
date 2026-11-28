@@ -16,6 +16,10 @@ import torchmetrics
 import time, math, numbers, secrets, warnings, contextlib, reprlib, copy, os, platform, functools, inspect
 from collections.abc import Mapping
 try:
+    from .training_parameters import TrainingParameters   # imported as part of a package
+except ImportError:
+    from training_parameters import TrainingParameters    # re-exported: from train_harness import TrainingParameters
+try:
     from tqdm.auto import tqdm   # widget bars in Jupyter, text bars in a terminal
 except ImportError:
     tqdm = None
@@ -123,7 +127,12 @@ class Trainer:
         trainer.train(n_epochs=10, early_stopping=True)
         trainer.evaluate(test_dl)
 
+        # or with the keyword arguments bundled in a reusable TrainingParameters:
+        params = TrainingParameters(default_lr=3e-4, grad_clip=1.0)
+        trainer = Trainer.from_params(model, train_dl, valid_dl, params, verbose=0)
+
     Main methods:
+        from_params(...)      build a Trainer from a TrainingParameters plus per-call overrides.
         train(...)            train for n epochs, validating each epoch; restores the best checkpoint.
         train_one_cycle(...)  train() with a temporary OneCycleLR schedule stepped every batch.
         evaluate(dataloader)  metric (single output) or dict of losses/metrics (multiple outputs).
@@ -436,6 +445,31 @@ class Trainer:
             for name, value in rows.items():
                 if value is not None:
                     print(f'  {name + ":":<{width}}{value}')
+
+    @classmethod
+    def from_params(cls, model, train_dataloader, valid_dataloader, params=None, /, **overrides):
+        """A Trainer built from a TrainingParameters, the same as Trainer(model, train, valid, **kwargs).
+
+        params: a TrainingParameters; None means all defaults.
+        overrides: Trainer keyword arguments that replace params' values for this Trainer only, e.g.
+            Trainer.from_params(model, train_dl, valid_dl, params, verbose=0). Any value is accepted
+            here, including an optimizer or scheduler instance.
+        The criterion and metric taken from params are deep-copied, so Trainers built from the same
+        params never share a metric's running state or a stateful loss; overrides are used as given.
+        """
+        if params is None:
+            params = TrainingParameters()
+        elif not isinstance(params, TrainingParameters):
+            raise TypeError(f'params must be a TrainingParameters, not {type(params).__name__}; pass Trainer '
+                            'keyword arguments as overrides, e.g. Trainer.from_params(model, train, valid, verbose=0)')
+        kwargs = params.as_kwargs()
+        unknown = overrides.keys() - kwargs.keys()
+        if unknown:
+            raise TypeError(f'unknown Trainer arguments: {", ".join(sorted(unknown))}')
+        kwargs['criterion'] = copy.deepcopy(kwargs['criterion'])
+        kwargs['metric'] = copy.deepcopy(kwargs['metric'])
+        kwargs.update(overrides)
+        return cls(model, train_dataloader, valid_dataloader, **kwargs)
 
 
     _VERBOSE_LEVELS = {'silent': 0, 'epochs': 1, 'normal': 2, 'full': 3}
