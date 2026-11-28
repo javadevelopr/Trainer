@@ -1,0 +1,1422 @@
+# Train harness (train_harness.py): changes and usage notes
+
+One file of notes on the Trainer harness, oldest changes first. Later parts
+supersede earlier ones where they disagree; those places are marked.
+
+- [Part 1. Review, bug and performance fixes, AMP/compile, usage (2026-10-16)](#part-1-review-bug-and-performance-fixes-ampcompile-usage-2026-10-16)
+- [Part 2. Keeping the optimizer in sync with the model (2026-10-17)](#part-2-keeping-the-optimizer-in-sync-with-the-model-2026-10-17)
+- [Part 3. Task inference, checkpointing, batches, multiple inputs/outputs, device placement (2026-10-28)](#part-3-task-inference-checkpointing-batches-multiple-inputsoutputs-device-placement-2026-10-28)
+- [Part 4. Setup summary, verbose, progress bars, speed check (2026-10-30)](#part-4-setup-summary-verbose-progress-bars-speed-check-2026-10-30)
+- [Part 5. Gradient clipping: grad_clip (2026-10-30)](#part-5-gradient-clipping-grad_clip-2026-10-30)
+- [Part 6. Stateful RNNs/LSTMs: reset_state (2026-11-12)](#part-6-stateful-rnnslstms-reset_state-2026-11-12)
+- [Part 7. Activation regularization: ar, tar (2026-11-12)](#part-7-activation-regularization-ar-tar-2026-11-12)
+- [Part 8. Class docstring (2026-11-14)](#part-8-class-docstring-2026-11-14)
+- [Part 9. Data as in-memory tensors: (X, y) and batch_size (2026-11-14)](#part-9-data-as-in-memory-tensors-x-y-and-batch_size-2026-11-14)
+- [Part 10. One reusable batch bar: fixes "model not found" widgets (2026-11-14)](#part-10-one-reusable-batch-bar-fixes-model-not-found-widgets-2026-11-14)
+- [Part 11. One verbose level replaces verbose/progress; hardware in the setup summary (2026-11-17)](#part-11-one-verbose-level-replaces-verboseprogress-hardware-in-the-setup-summary-2026-11-17)
+- [Part 12. Querying the best results: best_epoch, best_results(), best_metric() (2026-11-23)](#part-12-querying-the-best-results-best_epoch-best_results-best_metric-2026-11-23)
+- [Part 13. Param groups, optimizer classes/factories, scheduler factories (2026-11-27)](#part-13-param-groups-optimizer-classesfactories-scheduler-factories-2026-11-27)
+- [Part 14. scheduler_step='batch' (2026-11-27)](#part-14-scheduler_stepbatch-2026-11-27)
+- [Part 15. TrainingParameters and Trainer.from_params (2026-11-27)](#part-15-trainingparameters-and-trainerfrom_params-2026-11-27)
+
+(Parts 2 and 3 were `train_harness_sync_optimizer.txt` and
+`train_harness_batches_and_task_inference.txt`.)
+
+## Part 1. Review, bug and performance fixes, AMP/compile, usage (2026-10-16)
+
+This part summarises the review of the Trainer class in `train_harness.py`:
+what was wrong or slow, what was changed and why, the new optional
+arguments, and the DataLoader settings to use alongside it.
+
+All changes were tested in a scratch Python environment (torch 2.14.1,
+torchmetrics, macOS 26.6 on Apple Silicon). Tests covered CPU and MPS.
+CUDA was not available, so CUDA behaviour is based on how PyTorch is
+documented to work, not on a test run.
+
+### 1. Bugs fixed
+
+#### 1.1 OneCycleLR was stepped once per epoch instead of once per batch
+
+**Problem:** `train_one_cycle()` builds OneCycleLR with
+
+```
+total steps = epochs * steps_per_epoch
+```
+
+but the scheduler was only stepped at the end of each epoch. The
+schedule only got about `1/steps_per_epoch` of the way through, so
+the learning rate stayed near `max_lr/25` (4e-4 with the defaults)
+and never reached `max_lr`. Training converged much more slowly than
+it should have. This was the biggest cost in the file.
+
+**Fix:** `train_one_cycle()` sets an internal flag (`_step_per_batch`).
+While it is set, the scheduler steps after every optimizer step.
+Other schedulers (StepLR etc.) still step once per epoch. The flag
+is reset afterwards in a try/finally.
+
+**Verified:** OneCycle now completes all of its steps (e.g. 21/21) and
+the learning rate rises to `max_lr` and anneals back down.
+
+#### 1.2 Number of classes was taken from the number of samples
+
+**Problem:** for a dataset that wasn't a Subset, the code used
+len(dataset), which is the number of samples (e.g. 50000 for
+CIFAR-10), as `num_classes`. torchmetrics would either raise a shape
+error or build huge per-class state.
+
+**Fix:** `num_classes` comes from dataset.classes, unwrapping nested
+Subsets. There is also a new `num_classes=` argument for datasets
+without a .classes attribute. The task string is now lowercase
+('binary' / 'multiclass'). (Since replaced: the task and class
+count now follow the model's output; see Part 3, section 4.)
+
+#### 1.3 A metric you passed in was not moved to the device
+
+**Problem:** `metric.device = device` does not move a torchmetrics
+metric. `device` is a read-only property, so the line would
+probably raise an error.
+
+**Fix:** self.metric = metric.to(device), for both custom and default
+metrics.
+
+### 2. Performance fixes
+
+#### 2.1 loss.item() on every batch
+
+**Problem:** .item() forces the CPU to wait for the GPU on every step,
+so the GPU can't queue work ahead.
+
+**Fix:** the loss is summed on the device
+
+```
+(total_loss += loss.detach())
+```
+
+and read with .item() once per epoch.
+
+**Side effect:** GPU work is asynchronous, so the epoch timer would be
+slightly off. A `_synchronize()` helper (CUDA or MPS) runs before the
+timer stops.
+
+#### 2.2 Training metric received the non-detached output
+
+**Fix:** `metric.update(y_pred.detach(), y)`, so the metric doesn't
+touch the autograd graph.
+
+#### 2.3 Host-to-device copies were blocking
+
+**Fix:** `.to(device, non_blocking=True)` in both training and
+evaluation. Transfers now go through a `_to_device()` helper.
+
+**NOTE:** this only helps if the DataLoader uses `pin_memory=True` on
+CUDA (see section 5).
+
+### 3. Minor fixes
+
+- `Initializer.use_he_init` now covers nn.Conv2d as well as nn.Linear.
+  Before, conv layers kept PyTorch's default initialization. It also
+  skips layers with bias=False instead of crashing.
+- Removed the dead `def history(self)` method. The instance attribute
+  self.history (a dict) replaced it as soon as `__init__` ran.
+  self.history is still available as before.
+- The "best epoch" comparison now uses the metric's `higher_is_better`
+  attribute (torchmetrics provides it), so lower-is-better metrics
+  work. If the attribute is missing, higher is assumed better. The
+  first epoch always counts as best (previously `best_metric` started at
+  a hard-coded 0.0).
+- The final checkpoint reload uses
+
+  ```python
+  torch.load(path, map_location=self.device, weights_only=True)
+  ```
+
+  so a checkpoint loads onto the right device without unpickling
+  arbitrary objects.
+
+**Behaviour changes to know about:**
+
+- self.device is now a torch.device, not a string.
+- If you build a Trainer on a dataset without a .classes attribute and
+  don't pass a metric, you now need to pass `num_classes=`. (No longer
+  true: the class count is inferred from the model; see Part 3, section 4.)
+
+### 4. New features
+
+#### 4.1 Mixed precision (AMP)
+
+**What it does:** runs the forward pass and loss in 16-bit floats
+(fp16 or bf16) where that is safe, keeping sensitive operations
+(e.g. the loss) in fp32. 16-bit math uses less memory bandwidth
+and faster hardware paths. Typical speedup is 1.5-3x for CNNs on
+NVIDIA GPUs; on MPS it is usually smaller and less predictable.
+
+How it is implemented (device-agnostic, no MPS-specific code):
+
+- `torch.autocast(device_type=self.device.type, ...)` around the
+  forward pass and loss, in both training and evaluation.
+- torch.amp.GradScaler(self.device.type) for fp16. With bf16 or
+  AMP off it is disabled and does nothing, so one code path
+  covers every device.
+- **The training step is:**
+
+  ```python
+  scaler.scale(loss).backward(); scaler.step(optimizer);
+  scaler.update(); optimizer.zero_grad()
+  ```
+
+**Default precision per device:**
+
+```
+CUDA : bf16 if torch.cuda.is_bf16_supported() (Ampere or newer,
+       no GradScaler needed), otherwise fp16 + GradScaler
+MPS  : fp16 + GradScaler. bf16 also worked on the tested
+       setup, but older macOS/torch versions don't support it.
+CPU  : AMP off. bf16 autocast is often slower on CPUs without
+       AMX/AVX512-BF16.
+```
+
+**Caveats:**
+
+- With fp16, the GradScaler occasionally skips an optimizer step
+  when it detects inf/NaN gradients, mostly early in training.
+  The per-batch OneCycleLR step then gives a harmless
+  "`lr_scheduler.step()` before optimizer.step()" warning.
+- If you add gradient clipping later, call
+  `scaler.unscale_(optimizer)` before `clip_grad_norm_`.
+- Metrics receive fp16/bf16 logits. That's fine for accuracy
+  (argmax); for probability-sensitive metrics pass
+  `y_pred.float()`.
+- On MPS, time a few epochs with amp=False and amp=True before
+  relying on it. (Measured: fp16 AMP was ~30% slower for a small
+  GRU model on mps; see Part 4, section 5.)
+
+#### 4.2 torch.compile
+
+**What it does:** a just-in-time compiler for the model. Instead of
+running each layer one operation at a time in Python, it captures
+the computation as a graph and generates optimized code for it.
+
+**The first time the model runs:**
+
+1. **Capture (TorchDynamo):** watches the Python code of forward()
+   and records tensor operations into a graph. Code it can't
+   handle (data-dependent ifs, print, numpy) causes a "graph
+   break": that part runs in normal Python and the rest is split
+   into separate graphs. It also records "guards" (input shape,
+   dtype, device, model.training); if one fails later, it
+   recompiles.
+2. **Backward pass (AOTAutograd):** works out the gradient
+   computation ahead of time, so the backward pass is optimized
+   too.
+3. **Code generation (Inductor):** Triton kernels on NVIDIA GPUs,
+   C++ on CPU, Metal shaders on MPS. The result is cached and
+   reused.
+
+**Where the speedup comes from:**
+
+- **Fusion:** e.g. BatchNorm -> ReLU -> add becomes one kernel that
+  reads and writes memory once instead of three times. CNNs are
+  often memory-bound, so this is the main gain. Convolutions
+  themselves mostly still use cuDNN.
+- Less Python and kernel-launch overhead. mode='reduce-overhead'
+  goes further and uses CUDA Graphs to replay a whole step with
+  almost no CPU work (best for small models / small batches).
+- **Autotuning:** mode='max-autotune' benchmarks kernel variants
+  and keeps the fastest. It compiles much more slowly.
+
+Typical result: about 1.2-2x faster for a CNN on a recent
+NVIDIA GPU, most when combined with AMP and `channels_last`.
+
+Benchmark on this Mac (small CNN, batch 64, time per training
+step):
+
+| Device | Eager  | Compiled | First 5 steps compiled (incl. compiling) |
+|--------|-------:|---------:|-----------------------------------------:|
+| CPU    | 123 ms | 135 ms   | 10.8 s                                   |
+| MPS    |  37 ms |  65 ms   |  2.3 s                                   |
+
+So compile made training SLOWER on both CPU and MPS here. Keep it
+off on the Mac; use it on NVIDIA GPUs.
+
+**How it is implemented:**
+
+- self.model stays uncompiled and the compiled version is stored
+  as `self._fwd`. The forward pass uses `self._fwd`. This matters
+  because a compiled module's `state_dict` keys get an
+  `'_orig_mod.'` prefix; saving from it would give checkpoints
+  that can't load into an uncompiled model. Checkpoints are
+  saved from self.model, so keys stay plain (e.g. '0.weight').
+- The compiled wrapper shares the same parameters, so the
+  optimizer and `load_state_dict` keep working on self.model.
+- model.train() and model.eval() produce different graphs
+  (BatchNorm/dropout behave differently). Each compiles once and
+  is then cached.
+- The first epoch after compiling is labelled
+  "(incl. compile)" in the printed output so its slow time isn't
+  mistaken for a problem.
+- A warning is raised if compile is on and the training
+  DataLoader doesn't set `drop_last=True` (see section 5).
+- AMP's autocast and GradScaler work under compile, and the
+  harness reads `loss/y_pred` straight away, which is safe even
+  with CUDA Graphs.
+
+#### 4.3 `channels_last` memory layout
+
+**What it does:** stores image tensors as NHWC instead of NCHW. On
+NVIDIA GPUs this is the layout tensor-core convolution kernels
+prefer, especially with AMP and compile.
+
+**How it is implemented:** when on, the model is converted with
+`model.to(memory_format=torch.channels_last)` before the optimizer
+is created, and 4-D input batches are converted in `_to_device()`.
+Checkpoints saved in `channels_last` load fine into a normal model.
+
+### 5. DataLoader settings (set these where you build your loaders)
+
+These aren't in `train_harness.py`; set them where you create the
+DataLoaders. For small CNNs, data loading is often the real bottleneck.
+
+`pin_memory = (device == 'cuda')`
+
+Needed for `non_blocking=True` to speed up transfers on CUDA. Not
+supported on MPS: PyTorch warns and falls back to normal memory,
+so set it only for CUDA.
+
+`num_workers > 0 (e.g. 4-8, depending on CPU cores)`
+
+Loads and augments batches in parallel worker processes.
+
+`persistent_workers = True (requires num_workers > 0)`
+
+Keeps workers alive between epochs instead of restarting them.
+
+`drop_last = True on the TRAINING loader when compile is on`
+
+The smaller last batch otherwise triggers a recompile and can
+switch the graph to slower dynamic-shape code. The validation
+loader's last batch causes one extra compile, which is fine.
+
+**Example:**
+
+```python
+train_dl = DataLoader(train_ds, batch_size=128, shuffle=True,
+                      num_workers=4, persistent_workers=True,
+                      pin_memory=(device == 'cuda'),
+                      drop_last=True)
+valid_dl = DataLoader(valid_ds, batch_size=256,
+                      num_workers=4, persistent_workers=True,
+                      pin_memory=(device == 'cuda'))
+```
+
+### 6. Trainer arguments: new ones and recommended values
+
+`num_classes=None`
+
+Leave as None if your dataset (or the dataset inside a Subset)
+has a .classes attribute. Otherwise pass the number of classes.
+Ignored if you pass your own metric.
+
+`amp=True`
+
+Mixed precision on CUDA and MPS (always off on CPU). Set False
+to compare speed or debug numerical issues.
+
+`amp_dtype=None`
+
+None picks automatically (see 4.1). Override with torch.float16
+or torch.bfloat16 if needed.
+
+`compile=False`
+
+- `False`: no compilation (recommended on Mac CPU/MPS).
+- `True`: default compile mode (recommended on NVIDIA GPUs).
+- `'reduce-overhead'`: CUDA Graphs; good for small models/batches.
+- `'max-autotune'`: slowest to compile, sometimes fastest.
+
+`channels_last=False`
+
+Set True on NVIDIA GPUs together with AMP and compile.
+
+**Recommended configurations:**
+
+```
+Mac (MPS):
+  Trainer(model, train_dl, valid_dl, device='mps')
+    # amp=True default (fp16); compile and channels_last off.
+    # Time a few epochs with amp=False vs True.
+
+NVIDIA GPU:
+  Trainer(model, train_dl, valid_dl, device='cuda',
+          compile=True, channels_last=True)
+    # amp=True default (bf16 on Ampere+); drop_last=True on train_dl.
+
+CPU:
+  Trainer(model, train_dl, valid_dl, device='cpu')
+    # AMP is off automatically; compile not recommended.
+```
+
+**Training:**
+
+```python
+trainer.train_one_cycle(n_epochs=..., max_lr=...)   # OneCycle, stepped per batch
+trainer.train(n_epochs=...)                         # any per-epoch scheduler
+trainer.evaluate(dataloader)
+trainer.history  # dict: train_loss, train_metric, valid_loss, valid_metric,
+                 # learning_rate (+ per-output keys; see Part 3, section 7)
+```
+
+**Initialization (now covers conv layers):**
+
+```python
+model.apply(Initializer.use_he_init)
+```
+
+## Part 2. Keeping the optimizer in sync with the model (2026-10-17)
+
+**Status:** APPLIED in commit a995d6a. Written 2026-10-17 as a plan; implemented as written:
+`Trainer.sync_optimizer()`, called as the first line of train().
+
+### Problem
+
+Trainer.self.model is the same object the caller holds, so in-place changes are shared.
+But the optimizer was built from the model's parameters at `__init__` time. If layers or
+parameters are swapped afterwards (e.g. model.fc = nn.Linear(...)), the optimizer keeps
+updating the old, now-detached parameters and the new layer never trains.
+
+### Approach
+
+Patch the existing optimizer in place rather than building a new one:
+
+- the `lr_scheduler` and GradScaler hold references to self.optimizer, so a new optimizer
+  would orphan the scheduler;
+- optimizer.state is keyed by Parameter objects, so state (Adam moments, step counts) for
+  untouched parameters is kept automatically.
+
+**Rules:**
+
+- parameters no longer in the model are removed from their group, and their state dropped;
+- new parameters are appended to param group 0 (NOT `add_param_group()`: schedulers record
+  one base lr per group at construction, so a new group breaks an existing scheduler);
+- a parameter whose tensor was replaced with a different shape (p.data = ...) keeps its
+  identity, so its stale state is reset to avoid a shape error on the next step;
+- a warning is emitted only when something changed, so the event isn't silent.
+
+### Implementation
+
+`Trainer.sync_optimizer()` applies the rules above; train() calls it first. No other changes
+were needed: the compiled `_fwd` wraps the same module (structural changes just trigger a
+recompile), and `train_one_cycle()` goes through train().
+
+### Known limitations / decisions to revisit
+
+- With multiple param groups (e.g. backbone vs head lrs), new params always land in group 0.
+  If that matters, add a parameter such as `sync_optimizer(group=0)`.
+- If the caller built an optimizer over only trainable params (filtered on `requires_grad`),
+  sync will add the frozen ones to group 0. Harmless (they have no grad, so steps skip them),
+  but they will appear in the optimizer.
+- A group whose params are all removed is left as an empty group (torch tolerates this), so
+  scheduler group counts stay consistent.
+
+### Tested (scratchpad prototype)
+
+- **Swapping the last Linear layer:** warning reports 2 added / 2 removed; Adam state of
+  untouched layers is unchanged; the new layer joins group 0 and gets state after training;
+  an existing StepLR scheduler keeps working.
+- **Calling it again with no changes:** no warning.
+- Replacing a tensor via .data with a different shape: its state is reset; same shape: kept.
+
+## Part 3. Task inference, checkpointing, batches, multiple inputs/outputs, device placement (2026-10-28)
+
+**Status:** APPLIED 2026-10-28. Sections 0-6 are in commit c11bab5; section 7 (multiple inputs and
+outputs) and the docstrings are in the commit that follows it; section 8 (device placement) in
+the one after that.
+Started from a failing learner.train() in ageron/Ch14.ipynb (cell 137: IMDB sentiment
+analysis with frozen BERT embeddings + bidirectional GRU). All changes below were tested
+against small synthetic models/dataloaders in ~/.venv (torch 2.14.0, torchmetrics 1.9.0).
+
+### 0. The original error, and why the traceback was misleading
+
+```
+AttributeError: 'list' object has no attribute 'to'
+```
+
+**Cause:** the notebook's `collate_fn` returned the labels as a plain Python list
+([[label] for review in batch]). `Trainer._to_device` called y.to(device) on it.
+(X was a transformers BatchEncoding, which has its own .to(), so X was fine.)
+
+The traceback pointed at `_temporary_lr_schedule` and at the `elif self.device.type == 'mps'`
+line, neither of which can raise this. ageron/harness.py is a symlink to `train_harness.py`,
+and the file had been edited after the kernel imported it: IPython shows the *old* line
+numbers next to the *current* file's text. The real frames were train() -> `_to_device()`.
+
+**Lesson:** after editing the harness, restart the kernel or importlib.reload(harness) before
+trusting a traceback.
+
+### 1. Dataloaders assigned before task inference (your change)
+
+`__init__` called `_get_task()` -- which reads `self.train_dataloader` -- before
+`self.train_dataloader` was assigned. The assignments now come first.
+
+### 2. Inferred `num_classes` reaches the metric (your change)
+
+`_get_task()` now returns (task, `num_classes`) so the default
+`torchmetrics.Accuracy(task=..., num_classes=...)` gets the inferred count. Before, it got
+the original argument (None), which breaks multiclass Accuracy.
+
+### 3. Metric target cast: `_metric_target()`
+
+BCEWithLogitsLoss needs float targets; torchmetrics classification metrics are documented
+to expect int targets. So the same y may need two dtypes. The harness now casts float
+targets to long, for the metric only, when the metric is a torchmetrics classification
+metric (detected via the metric class's module). Regression metrics are untouched.
+
+**Note:** torchmetrics 1.9 turned out to accept float 0./1. targets for binary Accuracy, so
+this is currently a safety net rather than a required fix. It's the one place the harness
+deliberately converts types, because no single correct target dtype satisfies both the
+loss and the metric.
+
+### 4. Task inference rewritten: `_get_task()`
+
+**Old rule:** binary if `num_classes` <= 2, where `num_classes` came from dataset.classes or from
+the model output via `_l[1] if len(_l) > 2 else _l[-1]`. Two bugs:
+
+- 2-class models with 2 logits (CrossEntropyLoss) were labelled binary and got
+  BCEWithLogitsLoss -> "Target size ([16]) must be the same as input size ([16, 2])".
+- Models returning shape (B,) used `_l[-1]` = the batch size as `num_classes` -> multiclass
+  with 16 classes; training ran silently with loss ~23 and accuracy 0.
+
+**New rule:** the task follows from the model's output, not the class count.
+
+- Probe one batch through the model under `torch.no_grad()` in eval mode (so BatchNorm
+  running stats aren't updated), then restore the previous train/eval mode.
+- 1 logit per sample ((B,) or (B, 1)) -> binary (BCEWithLogitsLoss, BinaryAccuracy).
+- C logits along dim 1 ((B, C) or (B, C, L)) -> multiclass with `num_classes` = C,
+  even when C == 2.
+- If `num_classes` (passed in, or from dataset.classes) disagrees with C, warn and use C.
+
+**Cost:** one extra forward pass at Trainer construction, but only when criterion or metric
+isn't passed.
+
+### 5. `checkpoint_path=None` now disables checkpointing
+
+`checkpoint_path or f'{token}.pt'` meant None still produced a random file name, so the
+`if self.checkpoint_path is not None` guards never fired and every Trainer wrote a new .pt
+file into the working directory.
+
+- default is now `checkpoint_path='auto'` -> random file name (old default behaviour)
+- None -> no saving, and no reload of the best weights at the end of train()
+- a string -> that path, as before
+
+Anything that passed None explicitly now gets no checkpoints.
+
+### 6. Batch handling: recursive device move, `prepare_batch` hook, clear errors
+
+**Design decision:** be flexible about the *structure* of a batch, strict about the *types*
+inside it. The harness should not convert a list of labels to a tensor on its own because:
+
+- it can't know the right dtype: torch.tensor([[0], [1]]) is long, which is right for
+  CrossEntropyLoss and wrong for BCEWithLogitsLoss -- auto-conversion just turns a clear
+  error into a confusing one inside the loss;
+- conversion belongs in the DataLoader: `collate_fn` runs in worker processes, and
+  `pin_memory` (which makes `non_blocking=True` transfers overlap compute) only pins tensors;
+- `default_collate` already returns tensors, so a list showing up usually means a bug in a
+  custom `collate_fn`.
+
+**What was implemented:**
+
+`_move(obj, channels_last=False)`
+
+Moves a nested batch to the device: tensors via `.to(device, non_blocking=True)`;
+objects with their own .to() (e.g. BatchEncoding) via that; dicts/Mappings, lists,
+tuples and namedtuples recursively; anything else (strings, ids kept for debugging)
+passes through unchanged. `channels_last` applies to 4-D tensors anywhere in the
+inputs, never to targets.
+
+`prepare_batch=None` (new Trainer argument)
+
+`prepare_batch(batch) -> (X, y)`, called on every raw batch before the checks and the
+device move (so it runs on CPU). For deliberate conversions, e.g.
+
+```python
+prepare_batch=lambda b: (b[0], torch.tensor(b[1], dtype=torch.float32))
+```
+
+or for splitting Hugging Face-style dict batches:
+
+```python
+prepare_batch=lambda b: ({k: v for k, v in b.items() if k != 'label'}, b['label'])
+```
+
+The train/evaluate loops now iterate whole batches (`for batch in loader`) so a batch
+no longer has to unpack as (X, y) before the hook runs.
+
+`_to_device(batch)` (signature changed: was `_to_device(X, y)`)
+
+Runs `prepare_batch`, checks the batch, then moves it. Raises TypeError when:
+
+- the batch isn't an (inputs, targets) pair -- message shows what arrived and an
+  example `prepare_batch` that splits a dict batch;
+- inputs or targets contain no tensors at all -- message shows the value and, for
+  targets, which dtype each common loss needs. The original IMDB bug now reads:
+
+  ```
+  TypeError: batch targets contain no tensors: got list [[0], [1], [0], ...].
+  Return tensors from your dataset/collate_fn (e.g. torch.tensor(labels,
+  dtype=torch.float32) for BCEWithLogitsLoss, dtype=torch.long for
+  CrossEntropyLoss), or pass prepare_batch=... to Trainer to convert them.
+  ```
+
+**Limits:**
+
+- The check only rejects parts with *no* tensors. A dict with one tensor plus a stray
+  list of ints passes and fails later in the model or loss.
+- A custom loss that takes targets with no tensors at all would be rejected; add an
+  opt-out if that's ever needed.
+- Code outside the harness calling `_to_device(X, y)` must switch to `_to_device((X, y))`.
+
+### 7. Multiple inputs and multiple outputs
+
+**Multiple inputs**
+
+The recursive mover (section 6) already moved nested inputs; what was missing was the call.
+New rule, in `_forward()`: a plain tuple of inputs is unpacked, `model(*X)`; everything else
+(tensor, dict, list, namedtuple, BatchEncoding) is passed as one argument, model(X).
+Dicts are deliberately NOT unpacked into keyword arguments: models like the Ch14 IMDB model
+take the whole encoding as one argument. For a model that wants keywords (e.g. a Hugging
+Face model), wrap it or have `prepare_batch` return a tuple.
+A dataset yielding (x1, x2, y) still needs `prepare_batch=lambda b: (tuple(b[:-1]), b[-1])`;
+the "expected an (inputs, targets) pair" error now suggests exactly that.
+
+**Multiple outputs**
+
+The model may return a tuple/list (outputs named 0, 1, ...), a namedtuple (named by field)
+or a dict (named by key). Targets use the same structure; a single target tensor is shared
+by every output (the usual case for auxiliary classifiers).
+
+- `criterion`: one loss applied to every output, or a list/dict with one per output.
+  Must be given explicitly for multi-output models (no inference).
+
+  **Limitation:** a single loss is always applied per output, so a joint loss that
+  needs all outputs at once (e.g. contrastive between heads) isn't supported.
+- `metric`: one metric (deep-copied per output, so their states don't mix), or a
+  list/dict with one per output; None = no metric for that output. With
+  metric=None the model gets no metrics and monitor stays on the loss.
+
+- `loss_weights`: `Trainer(loss_weights=...)` as a list/dict; outputs not listed get 1.0. The total
+  loss is `sum(weight * loss)` -- a sum, not a mean, so adding heads doesn't
+  silently shrink the gradients (same as Keras). Weight 0 skips that output's loss
+  (its metric is still tracked if it has a target).
+  `train(loss_weights=...)` and `train_one_cycle(loss_weights=...)` override them
+  for this and later runs -- the same pattern as `train(lr=...)`. Weights live on
+  the Trainer because they define the objective that validation and checkpointing
+  use; the override covers changing them between training phases.
+- `monitor`: what picks the best checkpoint and drives early stopping:
+  - `'loss'`: the weighted validation loss (lower is better)
+  - `'metric'`: the metric of a single-output model
+  - `<output name>`: that output's metric (direction from `higher_is_better`)
+
+  Default: `'loss'` for multi-output models; for single-output models it stays
+  `'metric'`, so existing notebooks checkpoint exactly as before.
+- `targets`: None for an output skips its loss and metric for that batch. A target missing
+  from the dict/tuple is an error unless that output's weight is 0.
+
+Models that return auxiliary outputs only in train mode (GoogLeNet/Inception): in eval
+mode, a lone tensor output is treated as the first output. The output structure is always
+taken from a train-mode forward pass -- during training, or, if evaluate() is called first,
+from a probe batch in train mode under `no_grad` with all buffers (BatchNorm running stats)
+restored afterwards.
+
+Per-output settings are checked against the output names on the first forward pass, with
+clear errors: entries for outputs that don't exist, outputs without a criterion, monitor on
+an output without a metric, a missing criterion for a multi-output model, and so on.
+
+**History, printout, `evaluate()`**
+
+- `self.history` now starts empty and fills in on the first epoch (it used to start with fixed
+  keys). Single-output keys: `train_loss`, `train_metric`, `valid_loss` (new), `valid_metric`,
+  `learning_rate`. Multi-output adds e.g. `train_loss/aux`, `valid_loss/aux`,
+  `train_metric/main`, `valid_metric/main`.
+- The per-epoch line now also shows valid loss, and '(best)' marks the monitored value.
+  Per-output losses go to history only, to keep the line short.
+- `evaluate(dl)`: single output -> the metric value (a float now; it used to be a 0-d tensor);
+  multi-output -> a dict of `'loss'`, `'loss/<name>'`, `'metric/<name>'`.
+
+**Internal restructuring**
+
+- `train()` and `_evaluate()` share one `_run_epoch()`; batches are counted, so the averages no
+  longer use `len(dataloader)`.
+- The probe forward pass at construction (only when criterion or metric is missing) feeds
+  `_get_task(out_shape, num_classes)`, which is now a pure function; the cached `_task` is gone.
+- `_metric_target(metric, y)` checks each metric separately.
+- **Fixed:** `train(n_epochs=0)` with checkpointing used to try to load a checkpoint that was
+  never saved.
+
+Public methods (`Trainer.__init__`, train, `train_one_cycle`, evaluate, `sync_optimizer`,
+`Initializer.use_he_init`) now have docstrings describing their parameters.
+
+Tested on cpu and mps (with AMP) -- see section 8 for device placement: two-input models, tuple/dict/namedtuple outputs, per-output
+and shared criteria/metrics/targets, loss-weight overrides (checked that the total loss equals
+the weighted sum of the per-output losses), monitor on a head metric, an Inception-style aux
+model with evaluate() before train(), and every error path above. The earlier single-output
+tests still pass.
+
+### 8. Device placement: device='auto' / 'model', models spread over devices
+
+**Problem:** with device not given, a model on the cpu was silently moved to mps/cuda. Moving a
+model to the cpu on purpose (e.g. to work around the Ch14 "`scaled_dot_product_attention` for
+MPS does not support dropout" error) therefore had no effect, and nothing said why.
+
+**Intent can't be detected:** a freshly built model and one moved with .to('cpu') are identical
+(.to('cpu') on a cpu model is a no-op and PyTorch records no history of .to() calls). The one
+real signal is a model spread over several devices -- nobody does that by accident.
+
+So instead of guessing, the move is made visible and can be switched off:
+
+- `device='auto'`: (default; None means the same) a model on an accelerator stays where it is;
+  a cpu model is moved to cuda/mps when available, with a warning:
+
+  ```
+  Trainer moved the model from cpu to mps; pass device='cpu' to train on the
+  cpu, or device='model' to always keep the model where it is.
+  ```
+- `device='model'`: always keep the model where it is.
+- `'cpu', 'mps', torch.device(...)`: used exactly as given (no warning).
+
+Why 'auto' stays the default rather than 'model': keeping the model in place is more
+predictable, but fails silently the other way -- forget .to(device) once and a BERT model
+trains on the cpu at a fraction of the speed. The warning gives most of the predictability
+without breaking notebooks that rely on the automatic move.
+
+Models spread over several devices (parameters and buffers on more than one device):
+
+- 'auto' and 'model' never move them; inputs go to the device of the first parameter.
+- an explicit single device raises a ValueError instead of collapsing the model onto it.
+- targets are moved to the device of the output they belong to before the loss, and outputs
+  and targets are moved to the trainer's device for the metrics (`_align()`).
+- mixed precision is turned off, with a warning, when the devices are of different types
+  (e.g. mps + cpu): torch.autocast covers one device type, so the cpu half got fp16 inputs
+  from the mps half and failed with "mat1 and mat2 must have the same dtype".
+
+**Tested on mps:** every placement combination above (cpu/mps models x default/None/'cpu'/
+torch.device/'model'/'mps'), a model split over mps and cpu trained end to end, and all the
+earlier test suites on cpu and mps.
+
+### Known, deliberately left as is
+
+`sync_optimizer()` adds every model parameter missing from the optimizer, including frozen
+ones you deliberately left out. Harmless while they stay frozen (no grads), useful if you
+unfreeze later, but they always land in `param_groups[0]`, which matters with per-group
+learning rates.
+
+## Part 4. Setup summary, verbose, progress bars, speed check (2026-10-30)
+
+> verbose and progress are replaced by one verbose level: see PART 11
+
+**Status:** APPLIED 2026-10-30. The first criterion/metric printout is in commit aae893e; the rest
+is in the commit that follows it.
+Tested on cpu and mps with small synthetic models (torch 2.14, tqdm 4.70, ipywidgets 8.1);
+the Jupyter widget bars were not checked in a notebook.
+
+### 1. Setup summary at construction
+
+Several settings are defaults or guessed from the model's output, so Trainer() now prints
+what it picked (example for the Ch14 NMT model):
+
+```
+Trainer setup
+  device:        mps (moved from cpu)
+  model:         NmtModel, 12.4M params (12.4M trainable)
+  criterion:     CrossEntropyLoss (default, inferred multiclass task with 10000 classes)
+  metric:        MulticlassAccuracy (default, inferred multiclass task with 10000 classes)
+  optimizer:     AdamW (default), lr 0.001, weight decay 0.001
+  scheduler:     none
+  amp:           on, float16 with GradScaler
+  checkpoint:    3f9a1c2e7b4d5a60.pt (best weights are restored after training)
+  data:          train 1,250 batches of 32 | valid 157 batches of 32
+```
+
+- device: notes "(moved from cpu)" for the automatic move (the warning from Part 3,
+  section 8 is still raised) or "(spread over ...)" for a split model.
+- model: the trainable count shows whether a frozen backbone is really frozen.
+- criterion/metric: "(default, inferred ...)" when guessed from the output shape;
+  multi-output settings print per output, e.g. {main: CrossEntropyLoss, aux: none}.
+- amp: when off, says why: amp=False, not supported on the device (cpu), or the model
+  is spread over more than one device type.
+- compile and `channels_last` only get a line when they are on.
+- data: an iterable dataset with no length shows "unknown number of batches".
+
+### 2. Messages during and after training
+
+- **On the first forward pass:** "Monitoring: valid metric (higher is better)" -- what picks
+  the checkpoint and drives early stopping, which used to be silent. Multi-output models
+  also get "Outputs: main (loss weight 1, metric MulticlassAccuracy), aux (...)".
+- `train_one_cycle()`: "Scheduler: OneCycleLR for this run, max lr 0.01, stepped every batch".
+- The epoch line shows validation time too: "| in 4.3s + 0.6s valid |". Before, the time
+  covered the training pass only.
+- **Early stopping:** "Early stopping: no improvement for 3 epochs".
+- **At the end:** "Restored the best weights, from epoch 3 (valid metric: 0.8712)".
+
+### 3. verbose=True   (new Trainer argument)
+
+verbose=False turns off everything above, the per-epoch lines and the progress bars, e.g.
+for hyperparameter sweeps. Warnings are still shown. Can be changed later: trainer.verbose.
+
+### 4. Progress bars: progress=True   (new Trainer argument)
+
+- An overall bar over the epochs, showing the best valid score so far. It stays when the
+  run ends, e.g. at 7/20 after early stopping.
+- A bar for each epoch's training batches and one for validation; both disappear when done.
+- The per-epoch lines and the Outputs/Monitoring lines are printed with tqdm.write(), so
+  they appear above the bars and remain as a record afterwards.
+- The batch bar shows the running loss, refreshed every 25 batches (class attribute
+  `Trainer._postfix_every`). Reading the loss makes the cpu wait for the gpu -- the per-batch
+  sync the harness otherwise avoids -- so it is not done every batch, and not at all
+  when the bars are off.
+- tqdm.auto: widget bars in Jupyter (needs ipywidgets), text bars in a terminal.
+- Off when verbose=False. Can be changed later: trainer.progress.
+- If tqdm isn't installed the harness still works, without bars (`_NoBar` stands in).
+- Re-running the section 5 benchmark with bars on gave the same times.
+
+### 5. Speed check: harness vs the notebook train() loop
+
+**Question:** is the harness much slower than the plain loop in ageron/Ch14.ipynb? No.
+Benchmark (2-layer GRU, vocab 2000, 4096 sequences, batch 32, NAdam, mps, warm-up epoch first):
+
+| Loop                               | Time per epoch (train + valid) |
+|------------------------------------|-------------------------------:|
+| notebook `train()`/`evaluate_tm()` | 3.90 s                         |
+| harness, defaults                  | 4.54 s                         |
+| harness, `amp=False`               | 3.45 s                         |
+
+- The harness's extra Python per batch costs microseconds; with amp=False it beats the
+  notebook loop, which calls loss.item() (a cpu-gpu sync) every batch.
+- The default fp16 autocast + GradScaler costs ~30% on mps for this model. On a Mac with
+  small models, try amp=False (Part 1, section 4.1 already suggests timing both).
+- The "orders of magnitude faster" impression came from Ch14 cell 119: that run's loss was
+  stuck at 9.2211 with accuracy 0.0000, on the same `nmt_model/optimizer` the harness had
+  just trained at lr=0.01, so it was not a fair comparison.
+
+### 6. Fixed along the way
+
+The criterion/metric printout in aae893e added a second `_describe()` method, which replaced
+the existing `_describe(obj)` used by the batch-format error messages. The new one is now
+`_describe_spec()`.
+
+## Part 5. Gradient clipping: `grad_clip` (2026-10-30)
+
+**Status:** APPLIED 2026-10-30.
+Tested on cpu and mps (fp32, and fp16 with GradScaler) with a small synthetic MLP.
+
+### 1. What it does
+
+Clipping by norm (`torch.nn.utils.clip_grad_norm_`). After every backward pass the gradients
+of all the parameters are treated as one vector; if its L2 norm is above `grad_clip`, every
+gradient is scaled by `grad_clip` / norm. The direction of the update is kept, only its length
+is capped. Below the threshold nothing changes.
+Whether it only catches "explosions" depends on the threshold: well above the typical norm it
+is a safety net for rare spikes; at a low value (1.0 is common for RNNs/transformers) it may
+clip most steps, which caps the step size all the time. Clipping by value is not offered.
+
+### 2. Where to set it
+
+- `Trainer(..., grad_clip=None)`: the max norm. None, 0 or False: off (the default).
+  True or a negative number raises a ValueError.
+- `train(grad_clip=...)` and `train_one_cycle(grad_clip=...)`: change it for this and later
+  runs, like lr and `loss_weights`. 0 or False turns it off; None keeps the current setting.
+- `grad_clip=float('inf')`: measure only -- never clips, but records the norms. Run an
+  epoch or two like this to see the typical norm before choosing a threshold.
+- New Trainer argument added at the end of the signature, so positional calls still work.
+
+### 3. The training step
+
+```python
+scaler.scale(loss).backward()
+scaler.unscale_(optimizer)          # only when clipping is on
+clip_grad_norm_(model.parameters(), grad_clip)
+scaler.step(optimizer)
+```
+
+- `unscale_` matters with fp16: GradScaler multiplies the gradients by a large factor (65536
+  at first), and clipping those would clip nearly every step by the wrong amount. It does
+  nothing when the scaler is off (bf16, fp32, cpu), so there is no separate branch.
+- An fp16 overflow gives an inf norm; GradScaler skips that step as before. Those steps
+  are left out of the recorded norm and clipped counts (on mps the first epoch showed
+  "clipped 75%" for this reason: the rest were overflow steps while the scale settled).
+- self.model.parameters() is used, which a compiled model shares.
+
+### 4. Monitoring
+
+While clipping is on (including the inf mode):
+
+- `history['train_grad_norm']`: mean pre-clip norm per epoch (over the finite steps).
+- `history['train_clipped']`: fraction of the epoch's steps that were clipped.
+- The epoch line gets "| grad norm: 39.5 (clipped 100%)" ("clipped" is left out in
+  measure-only mode).
+- The setup summary gets a "grad clip:" line (only when on).
+- The sums stay on the device and are read once per epoch, so no per-batch sync is added.
+- When off, the step is unchanged apart from one bool check.
+
+## Part 6. Stateful RNNs/LSTMs: `reset_state` (2026-11-12)
+
+**Status:** APPLIED 2026-11-12.
+Tested on cpu and mps in ~/.venv (torch 2.14.0) with a small stateful LSTM language model
+(next-token prediction, sequential non-shuffled chunks), plus a stateless MLP regression check.
+
+### 1. When it is needed
+
+**Only for stateful models:** ones that keep a hidden state (self.h) from one batch to the
+next, e.g. truncated backprop through time over a long text cut into consecutive chunks.
+Models that start from a fresh state on every call (nn.LSTM called without a hidden state:
+sequence classification, most seq2seq) already work and need nothing.
+
+### 2. Where to set it
+
+- `Trainer(..., reset_state=None)`: True calls model.reset(); a callable is called as
+  `reset_state(model)` (for other method names, or an RNN inside a submodule).
+  None/False: off (the default).
+- True on a model with no reset() method raises a ValueError; anything that isn't
+  None/False/True/a callable raises a TypeError.
+- Automatic detection of model.reset was left out on purpose: reset() is not a standard
+  nn.Module method, so it could call something unrelated.
+- Named `reset_state` rather than reset, which the class already uses for the metrics.
+- New Trainer argument added at the end of the signature, so positional calls still work.
+- It is called on self.model, which a compiled `self._fwd` shares.
+
+### 3. When it runs
+
+- At the start of every pass in `_run_epoch`: each training epoch, each validation and
+  evaluate(). This one place covers both "after every epoch" and "before validation".
+- Before and after the probe forward pass in `_probe()` (used in `__init__` to infer the
+  criterion/metric and by evaluate() before training), so the probe neither starts from
+  a stale state nor leaves its own behind.
+- The setup summary gets a "reset state:" line (only when on).
+
+Why the reset before each training epoch is required: `_evaluate` runs under
+`torch.inference_mode()`, so a state saved during validation is an inference tensor. If the
+next training epoch starts from it, backward fails with
+
+```
+"Inference tensors cannot be saved for backward".
+```
+
+The test reproduced exactly this without `reset_state` (with `drop_last=True` on the valid
+loader), and it trained normally with it. Resetting before validation also keeps the
+training state from leaking into the validation numbers.
+
+### 4. What the model still has to do
+
+- **Detach the state between batches:** self.h = tuple(t.detach() for t in h). Otherwise
+  the second batch fails with "Trying to backward through the graph a second time".
+  The Trainer can't do this, since it doesn't know where the state lives.
+- Keep the state in a plain attribute, not a registered buffer: a buffer goes into the
+  `state_dict` (and so the checkpoints), `load_state_dict` fails when the batch size differs,
+  and `_probe` would copy it back.
+- **Handle a smaller last batch:** reset when x.size(0) differs from the state's batch size,
+  or use `drop_last=True`.
+- With compile=True, changing Python attributes in forward can cause graph breaks or
+  recompiles.
+
+**Example:**
+
+```python
+class StatefulLM(nn.Module):
+    def reset(self): self.h = None
+    def forward(self, x):
+        if self.h is not None and self.h[0].size(1) != x.size(0):
+            self.h = None
+        o, h = self.rnn(self.emb(x), self.h)
+        self.h = tuple(t.detach() for t in h)
+        return self.out(o).permute(0, 2, 1)    # (B, C, T)
+
+Trainer(StatefulLM(), train_dl, valid_dl, reset_state=True)
+```
+
+### 5. Per-timestep outputs (no code change)
+
+For one prediction per timestep, return (B, C, T) with (B, T) targets, as in the
+example. `_get_task` reads dim 1 as the class count, and CrossEntropyLoss and torchmetrics'
+multiclass Accuracy both take (N, C, d1, ...), so the default loss, metric and task
+inference work as they are. A (B, T, C) output would be read as a T-class problem.
+
+## Part 7. Activation regularization: ar, tar (2026-11-12)
+
+**Status:** APPLIED 2026-11-12.
+Tested on cpu and mps (fp16 autocast with GradScaler) and with compile=True on cpu, in
+~/.venv (torch 2.14.0), with a small stateful LSTM language model with dropout.
+
+### 1. What it does
+
+The two RNN regularizers from AWD-LSTM (Merity et al.), as in fastai's RNNRegularizer:
+
+```python
+AR  = ar  * mean(dropped_out ** 2)                           # output AFTER dropout
+TAR = tar * mean((raw_out[:, 1:] - raw_out[:, :-1]) ** 2)    # output BEFORE dropout
+```
+
+AR keeps the activations small; TAR penalises large changes between consecutive time
+steps. Both are added to the loss that is backpropagated on each training batch.
+
+**Typical values:** ar=2, tar=1.
+
+### 2. Where to set it
+
+- Trainer(..., ar=0.0, tar=0.0): 0, False or None means off (the default).
+  True, a negative number, inf or a non-number raises a ValueError.
+- train(ar=..., tar=...) and `train_one_cycle(ar=..., tar=...)`: change them for this and
+  later runs; 0 turns that penalty off, None keeps the current value.
+- New Trainer arguments added at the end of the signature, so positional calls still work.
+- The setup summary gets an "activation reg:" line (only when on).
+
+### 3. How the model hands over the activations
+
+In forward, the model sets attributes on itself:
+
+```python
+self.raw_out     = raw        # needed when tar > 0
+self.dropped_out = dropped    # needed when ar > 0
+```
+
+Each is a (B, T, H) tensor (batch first), or a list/tuple of them (e.g. one per LSTM
+layer), in which case the per-tensor penalties are summed. The paper applies them to the
+last layer only; that is the model's choice.
+
+Why attributes rather than extra return values: anything the model returns as a
+tuple/dict is treated as separate outputs, each needing its own criterion and metric (or a
+loss weight of 0), and multi-output models lose the default loss and metric. Attributes
+leave the output alone, so task inference, metrics and evaluate() work as before. Same
+convention as model.reset() for `reset_state` (PART 6).
+
+- The Trainer clears both attributes before and after every training forward pass, so a
+  tensor from an earlier batch, the probe or validation is never used, and none is kept
+  alive after the step.
+- If a needed attribute is missing (None) after a training forward pass, a ValueError
+  names it, rather than the penalty silently doing nothing.
+- With compile=True, setting the attributes inside the compiled forward works (tested).
+
+### 4. Details
+
+- **Training only:** not computed during validation or evaluate().
+- **Not part of the reported loss:** `history['train_loss']` is still just the criterion, so it
+  stays comparable with `valid_loss` (checked: with lr=0 the reported train loss is the
+  same with and without the penalties). The weighted penalties, averaged over the
+  epoch's batches, go to `history['train_ar']` and `history['train_tar']` and the epoch line
+  ("train ar: ... | train tar: ..."). These keys are only appended while that penalty is
+  on, so after turning one off midway its list is shorter than `train_loss` (same as
+  `train_grad_norm` for `grad_clip`).
+- Computed in float32 (.float()) so pow(2) can't overflow under fp16 autocast.
+- Added before backward, so `grad_clip` clips the combined gradient (as in AWD-LSTM).
+- Summed on the device and read once per epoch: no per-batch sync.
+- A `raw_out` with a single time step contributes 0 to TAR (there are no differences).
+
+### 5. Not handled (documented gaps)
+
+- **Padding:** with padded variable-length batches the means include the padded positions;
+  masking would need the lengths.
+- TAR doesn't link the last step of one TBPTT batch to the first step of the next, the
+  same as the reference implementations.
+- The time dimension is assumed to be dim 1 (batch first); there is no `time_dim` option.
+
+**Example:**
+
+```python
+def forward(self, x):
+    raw, h = self.rnn(self.emb(x), self.h)
+    self.h = tuple(t.detach() for t in h)
+    dropped = self.drop(raw)
+    self.raw_out, self.dropped_out = raw, dropped
+    return self.out(dropped).permute(0, 2, 1)     # (B, C, T)
+
+Trainer(model, train_dl, valid_dl, reset_state=True, ar=2, tar=1)
+```
+
+## Part 8. Class docstring (2026-11-14)
+
+**Problem:** Trainer? in Jupyter (and help(Trainer), editor hover tooltips) showed
+`Docstring: <no docstring>`. The full argument documentation was on `__init__`, which
+IPython only shows further down under "Init docstring", so it was easy to miss.
+
+**Change:** moved that docstring from `__init__` to the class body (re-indented, text
+unchanged) and put a short overview in front of it: a usage example, the public methods
+(train, `train_one_cycle`, evaluate, `sync_optimizer`) and where the per-epoch results are
+kept (.history). `__init__` no longer has its own docstring, so the text isn't shown twice.
+Documentation only, no behavior change.
+
+## Part 9. Data as in-memory tensors: (X, y) and `batch_size` (2026-11-14)
+
+**Before:** `train_dataloader` / `valid_dataloader` had to be iterables of (inputs, targets)
+batches (a DataLoader, a list of batches, ...). Passing tensors directly failed with
+"expected each batch to be an (inputs, targets) pair", because iterating (X, y) yields
+all of X, then all of y.
+
+### 1. Usage
+
+```python
+Trainer(model, (X_train, y_train), (X_valid, y_valid), batch_size=64)
+trainer.evaluate((X_test, y_test))
+```
+
+- X and y can be tensors or numpy arrays (converted with `torch.as_tensor`, no copy).
+- Either can also be a tuple/list/dict of them, as for batches: ((X1, X2), y) for a
+  model(x1, x2), ({'x': X}, y) for a dict input, (X, (y1, y2)) for several outputs.
+- Every array must have the same length (first dimension), otherwise a ValueError
+  gives the lengths found.
+- `batch_size` (new, last argument, default 32) is only used for tensor data; it is
+  ignored for dataloaders. evaluate() uses it too when given tensors.
+- Training data is reshuffled every epoch; validation/evaluate data keeps its order.
+- The last batch is smaller when the length isn't a multiple of `batch_size` (no
+  `drop_last`). With compile=True this still triggers the existing recompile warning,
+  which now says to make the length a multiple of `batch_size` or use a DataLoader.
+- `prepare_batch` is still applied to each batch, and batches are moved to the device as
+  usual, so the tensors can stay on the cpu (or already be on the device).
+- The setup summary says "N batches of B from tensors (S samples, shuffled)".
+
+### 2. How it works
+
+- `_as_tensor_data(data)` decides whether data is (X, y) arrays: a tuple/list of length 2
+  whose leaves are all tensors/numpy arrays with at least one dimension. Anything else
+  (DataLoader, list of batches, generator) is passed through unchanged, so existing
+  code behaves as before.
+- **Ambiguous case:** a list of exactly two batches, [(xb, yb), (xb, yb)], has the same
+  shape as ((X1, X2), (y1, y2)). A *list* whose two items are both tuples/lists is
+  therefore taken as batches; use a *tuple* for multi-input + multi-output data.
+- `_TensorBatches` wraps the tensors: len() is the number of batches, and each epoch it
+  slices whole batches (a randperm index when shuffling) instead of collating one sample
+  at a time like DataLoader(TensorDataset(...)), so it is faster for small models.
+
+  **Checked:** with shuffling off it gives exactly the same weights as the equivalent
+  DataLoader.
+
+### 3. Not handled
+
+- A single tensor (no targets) is still rejected with the batch-pair error.
+- No `num_workers` / `pin_memory` / `drop_last` options: use a DataLoader for those.
+- `num_classes` can't be read from dataset.classes; it is inferred from the model output
+  (or pass `num_classes=`).
+
+## Part 10. One reusable batch bar: fixes "model not found" widgets (2026-11-14)
+
+**Problem:** training cells in Jupyter sometimes showed "Error displaying widget: model not
+found" (seen in `ML_notebooks/dating_app_match_xgboost_two_tower.ipynb`). Training itself
+was unaffected.
+
+**Cause:** in a notebook each tqdm bar is an ipywidget: a widget model in the kernel, and an
+output in the cell that only stores the model's id. train() opened a new leave=False bar
+for every training pass and every validation pass, i.e. `1 + 2 * n_epochs` widgets per run
+(41 for 20 epochs). A finished leave=False bar closes its widget model, but its output
+stays in the cell. The frontend then shows the error when it draws an output whose model
+is gone:
+
+- during the run, when a bar is closed before the frontend has drawn it; validation
+  passes of a few ms make this a race that only happens sometimes;
+- later, when outputs are redrawn (reopening the notebook without saved widget
+  state, a kernel restart, VS Code re-rendering after scrolling).
+
+Not specific to `train_one_cycle()`, which runs the same loop through train().
+
+**Change:**
+
+- train() opens two bars per run (`_run_bars`): the epochs bar (kept when done, as
+  before) and ONE batch bar (leave=False) kept in `self._run_bar`.
+- Every training/validation pass resets that batch bar (`_batch_bar`): reset(total=
+  len(loader)), `set_description('epoch N' / 'valid')`, postfix cleared, then
+  bar.update() after each batch. The loop iterates the dataloader itself instead of
+  the tqdm wrapper.
+- evaluate() called on its own still opens one bar of its own, as before.
+- `self._run_bar` is cleared in a finally, so an error or KeyboardInterrupt mid-run
+  doesn't leave a stale bar for the next call.
+- `_NoBar` gained reset / `set_description` / `set_postfix_str` no-ops.
+
+**Checked:**
+
+- Executed in a real Jupyter kernel (nbclient), a 10-epoch `train_one_cycle()` cell had
+  21 widget outputs before and 2 after.
+- 2 bars per train() / `train_one_cycle()` run (batch bar reset `2 * n_epochs` times), 1
+  for evaluate(), 2 with early stopping; none with progress=False, verbose=False or
+  without tqdm; a dataloader without len() works (unknown total).
+- After an exception mid-run `_run_bar` is None and the next train() works.
+
+**Still possible:** when you reopen a saved notebook, the two remaining bars of each run can
+show the same error unless widget state is saved with it (JupyterLab: Settings > Save
+Widget State Automatically). Use progress=False to have no widgets at all.
+
+## Part 11. One verbose level replaces verbose/progress; hardware in the setup summary (2026-11-17)
+
+### 1. verbose is now a level; the progress argument is gone
+
+| level | name       | prints |
+|-------|------------|--------|
+| 0     | `'silent'` | nothing, no bars (`False` means this) |
+| 1     | `'epochs'` | one line per epoch, early stopping, the restored checkpoint; no bars (good for logs / nohup / scripts) |
+| 2     | `'normal'` | + setup summary, outputs/monitoring line, the OneCycleLR line, tqdm bars (DEFAULT; `True` means this) |
+| 3     | `'full'`   | + per-GPU rows, cpu model, library versions in the summary |
+
+Each level includes the ones below it. Warnings are shown at every level.
+`trainer.verbose` can be set later (int, name or bool); it is stored as an int
+0-3 and anything else raises ValueError.
+
+Replacing old calls: `progress=False` with `verbose=True` -> `verbose='epochs'`;
+`verbose=False` -> `verbose=0` (or still `False`). Passing `progress=` now raises
+TypeError (unexpected keyword).
+
+### 2. Hardware rows in the setup summary (level 2), right after 'device'
+
+- `gpu`:
+  - CUDA: the GPU models (grouped, e.g. '4x NVIDIA A100-SXM4-80GB') and
+    free/total memory of the cuda device(s) the model is on. Free memory is
+    only read for those devices: `torch.cuda.mem_get_info` opens a CUDA context
+    (a few hundred MB) on the device it asks about, which would waste memory
+    on, and show up in nvidia-smi for, every other GPU of a shared machine.
+  - MPS: 'Apple GPU (mps), unified memory, up to X GB for the GPU'
+    (`torch.mps.recommended_max_memory`).
+  - Left out when there is no GPU.
+- `cpu`: cores (`os.cpu_count`), plus the cores usable by this process when fewer
+  (`os.sched_getaffinity`, Linux: taskset/SLURM/containers), plus torch's
+  intra-op thread count when it differs; then free/total RAM.
+  Free RAM needs psutil (optional import); without it only the total is
+  shown (`os.sysconf`).
+
+Level 3 replaces 'gpu' with one row per GPU (name, memory, compute
+capability, SMs, '(used)') and adds 'cpu model' (sysctl on macOS,
+`/proc/cpuinfo` on Linux) and 'versions' (python, torch, CUDA, cuDNN,
+torchmetrics, OS).
+
+Example (M1, level 2):
+
+```
+device:         mps (moved from cpu)
+gpu:            Apple GPU (mps), unified memory, up to 11.8 GB for the GPU
+cpu:            8 cores, torch uses 4 threads | RAM 3.8 GB free of 16.0 GB
+```
+
+**Checked:** all four levels on mps (bars only at 2-3, epoch lines at 1-3, nothing
+at 0); True/False map to 2/0; 4, -1, 'loud' raise ValueError. The CUDA rows
+were checked with mocked torch.cuda (mixed GPU models, cuda vs cuda:N, model
+on cpu, level 3): `mem_get_info` is only called for the devices in use. Not yet
+run on a real CUDA machine.
+
+## Part 12. Querying the best results: `best_epoch`, `best_results()`, `best_metric()` (2026-11-23)
+
+After train(), these give the values of the epoch whose weights the model
+holds:
+
+- `trainer.best_epoch`: 1-based index into .history (None before training)
+- `trainer.best_results()`: dict of every value recorded for that epoch:
+  `{'epoch', 'train_loss', 'train_metric', 'valid_loss', 'valid_metric', 'learning_rate', ...}`
+  plus per-output keys (`'valid_metric/aux'`) and `train_grad_norm`,
+  `train_ar`, ... when those were on
+- `trainer.best_metric(split='valid')`: float for a single-output model; for multiple
+  outputs the monitored output's metric, or a dict
+  `{output: metric}` when `monitor='loss'`. `split='train'`
+  gives the train metric. Anything else: ValueError.
+
+Which epoch is "best":
+
+- with a checkpoint (default): the best monitored epoch of the MOST RECENT
+  train() run, i.e. the weights train() restores. `best_value` resets every
+  run, so an earlier run's better epoch is not considered (its weights are
+  gone anyway; its values are still in .history).
+- `checkpoint_path=None`: the last epoch of the most recent run (the final
+  weights).
+
+The epoch number counts all epochs in `.history`, which accumulates across
+runs (the "Restored the best weights, from epoch N" line counts within the
+run).
+
+The best epoch's results are kept as a copy (`_best_results`) rather than read
+back from .history by index: keys like `train_grad_norm` or `train_ar` exist only
+for the epochs where clipping/AR was on, so their lists are shorter than the
+others and an index into history doesn't line up with them.
+
+**Caveats:**
+
+- The train values are running averages over the epoch while the weights
+  were changing, not a re-evaluation of the final weights; they can differ
+  a little from evaluate() on the training data. (The valid values match
+  evaluate() on the validation data.)
+- If train() is interrupted (KeyboardInterrupt), the best weights are not
+  restored, but `best_epoch` still points at the best epoch so far.
+
+**Checked (cpu, tensor data):** error before training; single output with
+checkpoint (`best_metric()` == max valid metric of the run == evaluate() on the
+valid data afterwards); a second run with `grad_clip` on (best epoch within run
+2, `train_grad_norm` included); `checkpoint_path=None` (last epoch); two outputs
+with monitor='loss' (dict) and monitor='b' (float); bad split -> ValueError.
+
+## Part 13. Param groups, optimizer classes/factories, scheduler factories (2026-11-27)
+
+**Goal:** per-group hyperparameters (no weight decay on biases/norms, a lower lr
+for a pretrained body than for a new head) without having to build the
+optimizer yourself, in particular with the default AdamW.
+
+**Constructor:**
+
+- `param_groups=None`: torch-style list of dicts with a 'params' key, e.g.
+
+  ```python
+  [{'params': model.body.parameters(), 'lr': 1e-5},
+   {'params': model.head.parameters()}]
+  ```
+
+  or a function model -> such a list, e.g. no decay on
+  biases:
+
+  ```python
+  lambda m: [{'params': [p for n, p in m.named_parameters()
+                         if n.endswith('bias')],
+              'weight_decay': 0}]
+  ```
+
+  A plain list of params is one group. Settings a group
+  leaves out come from the optimizer's defaults
+  (`default_lr` / `weight_decay` for the default AdamW).
+  Model params in no group go in a LAST group with the
+  defaults (otherwise `sync_optimizer` would add them to
+  group 0 on the first train(), which might be the
+  low-lr group). Params not in the model: ValueError.
+- `optimizer`: now also an optimizer class or factory, called with
+  the params/groups: `torch.optim.SGD`,
+  `functools.partial(torch.optim.SGD, lr=0.1, momentum=0.9)`.
+  This is the clean way to use groups with a non-default
+  optimizer. Anything else that isn't callable: TypeError.
+- `optimizer INSTANCE + param_groups`: warning; the optimizer is rebuilt with the same class
+  and defaults (its own groups are discarded, per-param
+  state is kept). If `lr_scheduler` is also an instance it
+  is tied to the discarded optimizer -> ValueError.
+- `lr_scheduler`: now also a factory called with the trainer's optimizer,
+  e.g. `functools.partial(torch.optim.lr_scheduler.StepLR, step_size=10)`. Needed with the default optimizer, a
+  class/factory, or `param_groups`, since the optimizer
+  doesn't exist before the Trainer builds it. (Told apart
+  from an instance by having no .optimizer attribute.)
+  A scheduler instance built on a different optimizer
+  than the trainer's now raises ValueError: before, it
+  silently had no effect on training.
+
+`train(param_groups=...)` / `train_one_cycle(param_groups=...)`:
+
+- rebuild the optimizer with the same class and defaults and the new
+  groups; each parameter's state (Adam moments, momentum buffers) carries
+  over, since optimizer state is keyed by the parameter tensor. Kept for
+  later runs, like lr / `grad_clip`.
+- `train(lr=..., param_groups=...)`: lr becomes the default for groups that
+  don't set their own lr (incl. the leftover group) instead of overriding
+  every group.
+- train(lr=...) alone still sets every group's lr, and now also
+  optimizer.defaults['lr'], so later rebuilt/leftover groups get it too.
+- ValueError if `trainer.lr_scheduler` is set (it is tied to the old
+  optimizer). Set it to None, then build a new one on trainer.optimizer.
+- `train_one_cycle` applies the groups before creating its OneCycleLR (so
+  its save/restore of lr/momentum matches the new groups); every group
+  peaks at `max_lr`; the groups stay after the run.
+- verbose >= 2 prints the rebuilt optimizer's groups.
+
+Rebuilding passes optimizer.defaults back to the class, filtered to the
+arguments its `__init__` accepts: torch's AdamW stores a
+`decoupled_weight_decay` default that `AdamW.__init__` rejects.
+
+**Setup summary:** the optimizer row lists every group's lr and weight decay,
+e.g. "AdamW (default), 2 param groups, lr 0.01/0.001, weight decay 0/0.001".
+
+**Unchanged:** `sync_optimizer` still adds parameters added to the model LATER to
+group 0.
+
+**Checked (cpu, tensor data):** default AdamW + groups (leftover group gets
+`default_lr/weight_decay`); callable groups; SGD partial + groups; bare class;
+SGD and AdamW instances + groups (warning, settings kept, trains); instance +
+groups + scheduler instance -> ValueError; scheduler factory with the default
+optimizer (StepLR halves the lr each epoch); foreign scheduler -> ValueError;
+instance + its own scheduler still fine; `train(lr, param_groups)` keeps
+`exp_avg` and sets the lrs as described; train(lr) then `train(param_groups)`
+uses the new lr for the leftover group; `train(param_groups)` with a scheduler
+-> ValueError; `train_one_cycle` with groups restores the lrs and drops its
+scheduler; empty / malformed / foreign-param groups and optimizer=3 raise.
+
+## Part 14. `scheduler_step='batch'` (2026-11-27)
+
+`lr_scheduler` used to be stepped once per epoch, unless `train_one_cycle` set
+the private `_step_per_batch` flag for its own OneCycleLR. Schedules sized in
+optimizer steps (warmup, e.g. SequentialLR of LinearLR + CosineAnnealingLR
+with `warmup_steps=100`, `total_steps=1000`) therefore needed a public switch:
+
+```python
+Trainer(..., lr_scheduler=..., scheduler_step='batch')
+trainer.scheduler_step = 'batch'      # also settable later, e.g. after
+                                      # assigning trainer.lr_scheduler
+```
+
+- `'epoch'` (default): step after every epoch, as before
+- `'batch'`: step after every optimizer step; total steps =
+  epochs * len(train batches)
+- anything else: ValueError
+
+`scheduler_step` is a property over `_step_per_batch`, so `train_one_cycle`'s
+save/restore (`_temporary_lr_schedule`) keeps working and restores the user's
+setting afterwards. 'batch' with no scheduler is a no-op (the per-batch step
+now checks `lr_scheduler` is not None). The setup summary says "stepped every
+batch/epoch".
+
+**Checked (cpu, tensor data, 6 batches/epoch):** SequentialLR warmup 6 + cosine
+24 with 'batch' over 5 epochs -> 30 steps, ends at `eta_min`; StepLR with the
+default 'epoch' -> 3 steps in 3 epochs; 'batch' without a scheduler trains;
+`train_one_cycle` leaves `scheduler_step` as it was; 'step' -> ValueError.
+
+## Part 15. TrainingParameters and `Trainer.from_params` (2026-11-27)
+
+The Trainer's keyword arguments can now be bundled in one reusable object,
+TrainingParameters (new file `training_parameters.py`, re-exported by
+`train_harness`), and passed with an alternate constructor:
+
+```python
+from train_harness import Trainer, TrainingParameters
+from dataclasses import replace
+
+base = TrainingParameters(optimizer=partial(torch.optim.SGD, lr=0.1, momentum=0.9),
+                          lr_scheduler=partial(StepLR, step_size=10),
+                          verbose='epochs')
+t1 = Trainer.from_params(model_a, train_dl, valid_dl, base)
+t2 = Trainer.from_params(model_b, (X, y), (Xv, yv),
+                         replace(base, batch_size=128),   # a variant
+                         verbose=0)                       # this Trainer only
+```
+
+`Trainer(...)` itself is unchanged; `from_params(model, train, valid, params, **overrides)`
+is the same as `Trainer(model, train, valid, **kwargs)`, with
+`kwargs` = params' fields updated by overrides. `params=None` means defaults.
+
+**TrainingParameters**
+
+- a dataclass with every Trainer keyword argument except model and data,
+  same names, defaults and order as `Trainer.__init__`. Keep the two in
+  sync when adding an argument (the check below compares them).
+- frozen: make variants with dataclasses.replace(params, field=value).
+- keyword-only, so a misspelt or positional argument is a TypeError.
+- `as_kwargs()`: the fields as a dict (shallow; dataclasses.asdict would
+  deep-copy the values).
+- it can build several Trainers, so it refuses (TypeError) objects tied
+  to one model or run: an optimizer instance, a scheduler instance, and
+  `param_groups` given as a list (also, its parameter generators would be
+  empty the second time). Pass a class/partial, a scheduler factory and
+  a function model -> groups instead. Instances can still be passed to
+  Trainer(...) or as `from_params` overrides.
+
+`from_params` deep-copies the criterion and metric taken from params, so
+Trainers from one params never share a metric's running state; overrides
+are used as given. Unknown override names and a params that isn't a
+TrainingParameters raise TypeError.
+
+Why not functools.singledispatchmethod on `__init__`: it dispatches on the
+first positional argument, so Trainer(model=..., ...) would fail, and
+help()/signature/tab completion would see `(*args, **kwargs)`.
+
+**Checked (cpu, tensor data):** fields match `Trainer.__init__`'s keyword
+arguments (names, defaults, order); two Trainers from one params get their
+own metric/criterion copies, optimizers and schedulers, and train;
+`from_params` with defaults gives the same history as Trainer(...) with the
+same kwargs; overrides (metric, verbose, an optimizer instance) win and
+are not copied; callable `param_groups` works twice; optimizer/scheduler
+instances, list `param_groups` (also through replace), unknown fields,
+positional fields, assignment, unknown overrides and a dict params raise;
+Trainer(model=..., ...) by keyword still works.
+
+These checks are pytest tests in `test_training_parameters.py`
+(`pytest test_training_parameters.py`). `test_fields_match_trainer_signature`
+fails when a Trainer argument is added without the matching field.
