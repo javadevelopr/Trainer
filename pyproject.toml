@@ -1,7 +1,7 @@
 [project]
 name = "trainer"
 version = "0.1.0"
-description = "Add your description here"
+description = "Training harness for ML models"
 readme = "README.md"
 authors = [
     { name = "javadevelopr865", email = "javadevelopr865@gmail.com" }
